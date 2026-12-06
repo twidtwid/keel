@@ -3,6 +3,9 @@ name = "keel-streamdeck"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Hardware-agnostic Stream Deck Gen1/Gen2 hidraw driver and protocol framing for keel"
 
 [dependencies]
 anyhow.workspace = true

@@ -3,6 +3,9 @@ name = "keel-render"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Pure-Rust Stream Deck tile, screen, and offline PNG preview renderer for keel"
 
 [dependencies]
 anyhow.workspace = true

@@ -1,0 +1,736 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>keel — GitHub Social Preview</title>
+<style>
+  /* Reproducible 1280x640 (1.5x -> 1920x960, <1 MB for GitHub Social Preview).
+     Render locally:
+       chromium --headless --disable-gpu --no-sandbox --hide-scrollbars \
+         --window-size=1280,640 --force-device-scale-factor=1.5 \
+         --screenshot=assets/social-preview.png assets/social-preview.html
+  */
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+  }
+
+  :root {
+    --bg: #090b11;
+    --surface: #121521;
+    --surface-2: #181c2b;
+    --text: #eef1fb;
+    --muted: #9aa5ce;
+    --dim: #565f89;
+    --gold: #ffd100;
+    --blue: #7aa2f7;
+    --cyan: #7dcfff;
+    --green: #9ece6a;
+    --purple: #bb9af7;
+    --magenta: #f7768e;
+  }
+
+  html, body {
+    width: 1280px;
+    height: 640px;
+    overflow: hidden;
+    background: var(--bg);
+    color: var(--text);
+    font-family: "Adwaita Sans", "DejaVu Sans", system-ui, -apple-system, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .card {
+    position: relative;
+    width: 1280px;
+    height: 640px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 58px 54px 54px 74px;
+    background:
+      radial-gradient(640px 520px at 78% 48%, rgba(122, 162, 247, 0.16), transparent 68%),
+      radial-gradient(460px 420px at 88% 28%, rgba(255, 209, 0, 0.13), transparent 64%),
+      radial-gradient(380px 320px at 56% 74%, rgba(158, 206, 106, 0.09), transparent 64%),
+      var(--bg);
+  }
+
+  /* Subtle background dot grid matching twidtwid studio style */
+  .card::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background-image: radial-gradient(rgba(169, 177, 214, 0.085) 1px, transparent 1px);
+    background-size: 28px 28px;
+    mask-image: linear-gradient(90deg, rgba(0,0,0,0.85) 0%, rgba(0,0,0,0.35) 60%, rgba(0,0,0,0.12) 100%);
+    pointer-events: none;
+  }
+
+  /* Left copy column */
+  .left {
+    position: relative;
+    z-index: 2;
+    width: 510px;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    padding: 8px 0 4px 0;
+  }
+
+  .top-copy {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .eyebrow {
+    font-family: "JetBrainsMono Nerd Font", "Adwaita Mono", monospace;
+    font-size: 15px;
+    font-weight: 700;
+    letter-spacing: 0.2em;
+    text-transform: uppercase;
+    color: var(--gold);
+    margin-bottom: 14px;
+  }
+
+  .title-row {
+    display: flex;
+    align-items: baseline;
+    gap: 6px;
+    margin-bottom: 16px;
+  }
+
+  .title {
+    font-size: 98px;
+    font-weight: 800;
+    line-height: 0.94;
+    letter-spacing: -0.045em;
+    color: #f6f8ff;
+  }
+
+  .title-accent {
+    color: var(--gold);
+    text-shadow: 0 0 28px rgba(255, 209, 0, 0.35);
+  }
+
+  .rgb-bar {
+    width: 148px;
+    height: 4px;
+    border-radius: 999px;
+    background: linear-gradient(90deg, var(--gold) 0%, var(--green) 36%, var(--cyan) 68%, var(--blue) 100%);
+    box-shadow: 0 0 18px rgba(122, 162, 247, 0.45);
+    margin-bottom: 26px;
+  }
+
+  .tagline {
+    font-size: 27px;
+    line-height: 1.38;
+    font-weight: 400;
+    color: var(--muted);
+    margin-bottom: 32px;
+    max-width: 500px;
+  }
+
+  .tagline strong {
+    color: #f2f5ff;
+    font-weight: 700;
+  }
+
+  .pills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 11px;
+    max-width: 495px;
+  }
+
+  .pill {
+    font-size: 16.5px;
+    font-weight: 600;
+    color: #e6ebff;
+    padding: 9px 18px;
+    border-radius: 999px;
+    background: rgba(20, 24, 38, 0.84);
+    border: 1px solid rgba(255, 209, 0, 0.34);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+    letter-spacing: -0.01em;
+  }
+
+  .pill.blue {
+    border-color: rgba(122, 162, 247, 0.38);
+  }
+
+  .pill.green {
+    border-color: rgba(158, 206, 106, 0.36);
+  }
+
+  .repo-url {
+    font-family: "JetBrainsMono Nerd Font", "Adwaita Mono", monospace;
+    font-size: 18px;
+    color: #5f6992;
+    letter-spacing: 0.01em;
+  }
+
+  /* Right hardware showcase: 3D-tilted Corsair Galleon 100 SD silhouette */
+  .stage {
+    position: relative;
+    z-index: 2;
+    width: 635px;
+    height: 530px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    perspective: 1350px;
+  }
+
+  .hardware-unit {
+    position: relative;
+    width: 618px;
+    height: 468px;
+    border-radius: 26px;
+    background:
+      linear-gradient(145deg, #1b1f2e 0%, #10131d 52%, #0b0d14 100%) padding-box,
+      linear-gradient(135deg, rgba(125, 207, 255, 0.55) 0%, rgba(255, 209, 0, 0.42) 32%, rgba(192, 202, 245, 0.12) 65%, rgba(255, 255, 255, 0.05) 100%) border-box;
+    border: 1.5px solid transparent;
+    padding: 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    transform: rotateY(-11deg) rotateX(5.5deg) rotateZ(-0.6deg);
+    box-shadow:
+      -24px 36px 70px rgba(0, 0, 0, 0.78),
+      0 0 0 1px rgba(255, 255, 255, 0.04) inset,
+      0 0 60px rgba(122, 162, 247, 0.14),
+      18px -10px 55px rgba(255, 209, 0, 0.10);
+  }
+
+  /* Top continuous RGB lightbar */
+  .lightbar-wrap {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 4px;
+    gap: 14px;
+  }
+
+  .lightbar {
+    flex: 1;
+    height: 7px;
+    border-radius: 999px;
+    background: linear-gradient(
+      90deg,
+      #7aa2f7 0%,
+      #7dcfff 28%,
+      #9ece6a 56%,
+      #ffd100 84%,
+      #ff9e64 100%
+    );
+    box-shadow:
+      0 0 16px rgba(125, 207, 255, 0.55),
+      0 0 28px rgba(255, 209, 0, 0.35);
+  }
+
+  .status-chip {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-family: "JetBrainsMono Nerd Font", "Adwaita Mono", monospace;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--muted);
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+  }
+
+  .status-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--green);
+    box-shadow: 0 0 10px var(--green);
+  }
+
+  /* Main split body: RGB keyboard deck on left + integrated Stream Deck & LampArray dials on right */
+  .unit-body {
+    flex: 1;
+    display: grid;
+    grid-template-columns: 1.38fr 1fr;
+    gap: 15px;
+    min-height: 0;
+  }
+
+  /* Keyboard zone */
+  .kb-bay {
+    background: linear-gradient(180deg, #0d1018 0%, #0a0c13 100%);
+    border-radius: 16px;
+    border: 1px solid rgba(255, 255, 255, 0.06);
+    padding: 14px 13px 13px 13px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    position: relative;
+    overflow: hidden;
+  }
+
+  /* Subtle radial spatial pulse wave across the keyboard bay */
+  .kb-bay::after {
+    content: "";
+    position: absolute;
+    width: 240px;
+    height: 240px;
+    right: -55px;
+    top: 48%;
+    transform: translateY(-50%);
+    border-radius: 50%;
+    background: radial-gradient(circle, rgba(158, 206, 106, 0.16) 0%, rgba(125, 207, 255, 0.14) 36%, transparent 70%);
+    pointer-events: none;
+  }
+
+  .kb-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 6px;
+  }
+
+  .bay-label {
+    font-family: "JetBrainsMono Nerd Font", "Adwaita Mono", monospace;
+    font-size: 10.5px;
+    font-weight: 700;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: var(--dim);
+  }
+
+  .theme-badge {
+    font-family: "JetBrainsMono Nerd Font", "Adwaita Mono", monospace;
+    font-size: 10px;
+    font-weight: 600;
+    color: var(--cyan);
+    background: rgba(125, 207, 255, 0.1);
+    border: 1px solid rgba(125, 207, 255, 0.25);
+    padding: 2px 8px;
+    border-radius: 999px;
+  }
+
+  .kb-rows {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    position: relative;
+    z-index: 1;
+  }
+
+  .kb-row {
+    display: flex;
+    gap: 6px;
+  }
+
+  .keycap {
+    flex: 1;
+    height: 50px;
+    border-radius: 8px;
+    background: linear-gradient(180deg, #1b2030 0%, #141824 100%);
+    border: 1px solid var(--k-color, #7aa2f7);
+    box-shadow:
+      0 3px 0 #090b10,
+      0 0 11px var(--k-glow, rgba(122, 162, 247, 0.28)),
+      inset 0 1px 0 rgba(255, 255, 255, 0.08);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-family: "JetBrainsMono Nerd Font", "Adwaita Mono", monospace;
+    font-size: 11px;
+    font-weight: 700;
+    color: var(--k-text, #dbe3ff);
+    letter-spacing: 0.02em;
+  }
+
+  .keycap.sm {
+    height: 34px;
+    font-size: 9.5px;
+  }
+
+  .keycap.w-15 { flex: 1.45; }
+  .keycap.w-18 { flex: 1.75; }
+  .keycap.w-22 { flex: 2.2; }
+  .keycap.w-space { flex: 3.4; }
+
+  .c-gold   { --k-color: rgba(255, 209, 0, 0.78);   --k-glow: rgba(255, 209, 0, 0.34);   --k-text: #ffe97d; }
+  .c-blue   { --k-color: rgba(122, 162, 247, 0.68); --k-glow: rgba(122, 162, 247, 0.28); --k-text: #c7d8ff; }
+  .c-cyan   { --k-color: rgba(125, 207, 255, 0.78); --k-glow: rgba(125, 207, 255, 0.36); --k-text: #d6f1ff; }
+  .c-green  { --k-color: rgba(158, 206, 106, 0.82); --k-glow: rgba(158, 206, 106, 0.38); --k-text: #dbf3be; }
+  .c-purple { --k-color: rgba(187, 154, 247, 0.72); --k-glow: rgba(187, 154, 247, 0.30); --k-text: #e3d5ff; }
+  .c-rose   { --k-color: rgba(247, 118, 142, 0.76); --k-glow: rgba(247, 118, 142, 0.34); --k-text: #ffd0d9; }
+
+  .kb-footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding-top: 6px;
+    border-top: 1px solid rgba(255, 255, 255, 0.05);
+    font-family: "JetBrainsMono Nerd Font", "Adwaita Mono", monospace;
+    font-size: 9.8px;
+    color: var(--dim);
+  }
+
+  .kb-footer span strong {
+    color: var(--green);
+    font-weight: 700;
+  }
+
+  /* Integrated Stream Deck + LampArray dial bay */
+  .deck-bay {
+    background: linear-gradient(180deg, #111420 0%, #0b0e17 100%);
+    border-radius: 16px;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    padding: 12px 13px 13px 13px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  /* Dual rotary dials with glowing HID LampArray rings */
+  .dials-row {
+    display: flex;
+    justify-content: space-around;
+    align-items: center;
+    padding: 2px 6px;
+  }
+
+  .dial-wrap {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .dial-ring {
+    width: 54px;
+    height: 54px;
+    border-radius: 50%;
+    padding: 4px;
+    background: conic-gradient(from 210deg, var(--gold), var(--green), var(--cyan), var(--gold));
+    box-shadow:
+      0 0 18px rgba(255, 209, 0, 0.42),
+      0 0 10px rgba(125, 207, 255, 0.28);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .dial-ring.right-dial {
+    background: conic-gradient(from 40deg, var(--cyan), var(--blue), var(--purple), var(--cyan));
+    box-shadow:
+      0 0 18px rgba(125, 207, 255, 0.44),
+      0 0 10px rgba(187, 154, 247, 0.26);
+  }
+
+  .dial-knob {
+    width: 100%;
+    height: 100%;
+    border-radius: 50%;
+    background: radial-gradient(circle at 35% 30%, #2a3044 0%, #141824 68%, #0c0f18 100%);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    position: relative;
+  }
+
+  .dial-knob::after {
+    content: "";
+    position: absolute;
+    width: 3px;
+    height: 10px;
+    background: var(--gold);
+    border-radius: 2px;
+    top: 6px;
+    left: 50%;
+    transform: translateX(-50%);
+    box-shadow: 0 0 6px var(--gold);
+  }
+
+  .dial-ring.right-dial .dial-knob::after {
+    background: var(--cyan);
+    box-shadow: 0 0 6px var(--cyan);
+    transform: translateX(-50%) rotate(38deg);
+    transform-origin: center 17px;
+  }
+
+  .dial-caption {
+    font-family: "JetBrainsMono Nerd Font", "Adwaita Mono", monospace;
+    font-size: 8.8px;
+    letter-spacing: 0.1em;
+    color: var(--dim);
+    text-transform: uppercase;
+  }
+
+  /* Galleon OLED screen (matches real keel-render output) */
+  .oled {
+    background: #141622;
+    border-radius: 10px;
+    border: 1px solid rgba(255, 209, 0, 0.22);
+    padding: 8px 10px 9px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    box-shadow: inset 0 0 18px rgba(0, 0, 0, 0.45);
+  }
+
+  .oled-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .oled-pill {
+    background: var(--gold);
+    color: #11131d;
+    font-size: 9px;
+    font-weight: 800;
+    letter-spacing: 0.06em;
+    padding: 2px 7px;
+    border-radius: 4px;
+  }
+
+  .oled-date {
+    font-size: 9.5px;
+    color: #6b7499;
+    font-weight: 600;
+  }
+
+  .oled-clock {
+    font-size: 27px;
+    font-weight: 800;
+    color: #c8d3f5;
+    text-align: center;
+    line-height: 1.02;
+    letter-spacing: -0.02em;
+    margin: 1px 0;
+  }
+
+  .oled-bar-track {
+    width: 100%;
+    height: 4px;
+    border-radius: 999px;
+    background: #24283b;
+    overflow: hidden;
+  }
+
+  .oled-bar-fill {
+    width: 68%;
+    height: 100%;
+    border-radius: 999px;
+    background: var(--gold);
+  }
+
+  .oled-sub {
+    display: flex;
+    justify-content: space-between;
+    font-size: 8.5px;
+    color: #7c86ad;
+    font-family: "JetBrainsMono Nerd Font", "Adwaita Mono", monospace;
+  }
+
+  /* 3x4 Stream Deck glass key grid */
+  .sd-grid {
+    flex: 1;
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    grid-template-rows: repeat(4, 1fr);
+    gap: 6px;
+  }
+
+  .sd-key {
+    background: linear-gradient(180deg, #21263a 0%, #181c2c 100%);
+    border-radius: 8px;
+    border: 1px solid rgba(255, 209, 0, 0.42);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    position: relative;
+    padding-top: 4px;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  }
+
+  .sd-key::before {
+    content: "";
+    position: absolute;
+    top: 4px;
+    width: 18px;
+    height: 2.5px;
+    border-radius: 999px;
+    background: var(--gold);
+  }
+
+  .sd-key.accent-blue {
+    border-color: rgba(122, 162, 247, 0.5);
+  }
+
+  .sd-key.accent-blue::before {
+    background: var(--blue);
+  }
+
+  .sd-key.accent-green {
+    border-color: rgba(158, 206, 106, 0.55);
+  }
+
+  .sd-key.accent-green::before {
+    background: var(--green);
+  }
+
+  .sd-key-title {
+    font-size: 11px;
+    font-weight: 700;
+    color: #d4deff;
+    line-height: 1.05;
+  }
+
+  .sd-key-sub {
+    font-size: 7.5px;
+    color: #6b7499;
+    margin-top: 1px;
+  }
+</style>
+</head>
+<body>
+  <div class="card">
+    <div class="left">
+      <div class="top-copy">
+        <div class="eyebrow">OPEN SOURCE · MIT · RUST</div>
+        <div class="title-row">
+          <div class="title">keel<span class="title-accent">.</span></div>
+        </div>
+        <div class="rgb-bar"></div>
+        <p class="tagline">
+          Unified Rust daemon for <strong>Corsair RGB</strong>,<br>
+          <strong>LampArray</strong>, and <strong>Stream Decks</strong>.
+        </p>
+        <div class="pills">
+          <div class="pill">Built for Omarchy</div>
+          <div class="pill blue">Bragi · LampArray · Decks</div>
+          <div class="pill green">Zero C deps · ~2.5 MB</div>
+        </div>
+      </div>
+      <div class="repo-url">github.com/twidtwid/keel</div>
+    </div>
+
+    <div class="stage">
+      <div class="hardware-unit">
+        <div class="lightbar-wrap">
+          <div class="lightbar"></div>
+          <div class="status-chip">
+            <span class="status-dot"></span>
+            <span>VOLATILE RGB</span>
+          </div>
+        </div>
+
+        <div class="unit-body">
+          <!-- Left: RGB keyboard matrix with spatial wave -->
+          <div class="kb-bay">
+            <div class="kb-header">
+              <span class="bay-label">BRAGI v1.5 · 146 LEDs</span>
+              <span class="theme-badge">LIVE THEME SYNC</span>
+            </div>
+
+            <div class="kb-rows">
+              <div class="kb-row">
+                <div class="keycap sm c-rose">ESC</div>
+                <div class="keycap sm c-blue">F1</div>
+                <div class="keycap sm c-blue">F2</div>
+                <div class="keycap sm c-cyan">F3</div>
+                <div class="keycap sm c-cyan">F4</div>
+                <div class="keycap sm c-green">F5</div>
+                <div class="keycap sm c-gold">F6</div>
+              </div>
+              <div class="kb-row">
+                <div class="keycap c-purple">⇥</div>
+                <div class="keycap c-blue">Q</div>
+                <div class="keycap c-blue">W</div>
+                <div class="keycap c-cyan">E</div>
+                <div class="keycap c-green">R</div>
+                <div class="keycap c-green">T</div>
+                <div class="keycap c-gold">Y</div>
+              </div>
+              <div class="kb-row">
+                <div class="keycap w-15 c-purple">CAPS</div>
+                <div class="keycap c-blue">A</div>
+                <div class="keycap c-cyan">S</div>
+                <div class="keycap c-green">D</div>
+                <div class="keycap c-green">F</div>
+                <div class="keycap c-gold">G</div>
+              </div>
+              <div class="kb-row">
+                <div class="keycap w-18 c-purple">⇧</div>
+                <div class="keycap c-blue">Z</div>
+                <div class="keycap c-cyan">X</div>
+                <div class="keycap c-green">C</div>
+                <div class="keycap c-gold">V</div>
+                <div class="keycap c-gold">B</div>
+              </div>
+              <div class="kb-row">
+                <div class="keycap c-purple">⌃</div>
+                <div class="keycap c-purple">⌥</div>
+                <div class="keycap c-gold">⌘</div>
+                <div class="keycap w-space c-cyan">SPACE</div>
+                <div class="keycap c-green">←</div>
+                <div class="keycap c-gold">→</div>
+              </div>
+            </div>
+
+            <div class="kb-footer">
+              <span>MI_02 BRIDGE · <strong>uinput</strong></span>
+              <span>30 FPS RIPPLE →</span>
+            </div>
+          </div>
+
+          <!-- Right: Integrated Galleon 100 SD dials + OLED + 3x4 Stream Deck -->
+          <div class="deck-bay">
+            <div class="dials-row">
+              <div class="dial-wrap">
+                <div class="dial-ring">
+                  <div class="dial-knob"></div>
+                </div>
+                <div class="dial-caption">PAGE</div>
+              </div>
+              <div class="dial-wrap">
+                <div class="dial-ring right-dial">
+                  <div class="dial-knob"></div>
+                </div>
+                <div class="dial-caption">VOLUME</div>
+              </div>
+            </div>
+
+            <div class="oled">
+              <div class="oled-top">
+                <span class="oled-pill">MEDIA</span>
+                <span class="oled-date">Omarchy</span>
+              </div>
+              <div class="oled-clock">09:41</div>
+              <div class="oled-bar-track"><div class="oled-bar-fill"></div></div>
+              <div class="oled-sub">
+                <span>VOL 68%</span>
+                <span>0% IDLE CPU</span>
+              </div>
+            </div>
+
+            <div class="sd-grid">
+              <div class="sd-key"><div class="sd-key-title">Prev</div></div>
+              <div class="sd-key"><div class="sd-key-title">Play</div><div class="sd-key-sub">Pause</div></div>
+              <div class="sd-key"><div class="sd-key-title">Next</div></div>
+              <div class="sd-key"><div class="sd-key-title">Vol -</div></div>
+              <div class="sd-key"><div class="sd-key-title">Mute</div></div>
+              <div class="sd-key"><div class="sd-key-title">Vol +</div></div>
+              <div class="sd-key accent-blue"><div class="sd-key-title">Source</div></div>
+              <div class="sd-key accent-green"><div class="sd-key-title">Pulse</div><div class="sd-key-sub">RGB</div></div>
+              <div class="sd-key accent-blue"><div class="sd-key-title">Audio</div></div>
+              <div class="sd-key accent-blue"><div class="sd-key-title">WS 1</div></div>
+              <div class="sd-key accent-blue"><div class="sd-key-title">WS 2</div></div>
+              <div class="sd-key accent-blue"><div class="sd-key-title">WS 3</div></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</body>
+</html>

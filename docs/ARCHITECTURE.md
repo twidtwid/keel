@@ -44,9 +44,21 @@ keel/
 `compute_next_timeout` computes the exact sleep duration until the soonest deadline:
 - Next 30 fps animation frame (`33 ms` while an overlay is animating)
 - Overlay / toast notification expiry
+- `key_bridge.next_deadline()` (4 ms `MI_02` release correlation grace window, plus non-blocking `evdev` grab retry / backoff timers)
 - Bragi Web Hub 60 s yield expiry
 - Galleon 100 SD `500 ms` keep-alive
 - Next wall-clock minute boundary (only when a deck with a tall clock display is connected; touchstrips without a clock are skipped)
+
+## Explicit state machines
+
+Hardware sessions, input bridging, deck rendering, and RGB compositing are modeled as explicit Rust enums rather than parallel booleans and `Option`s:
+
+- **Bragi control & yield (`BragiState`, `HostControlState`):** `Idle` → `HostControlled { sid, open_file }` ↔ `Yielded { until }` (with `AcquireStep` for clean rollback on partial acquire).
+- **LampArray control (`LampArrayState` + `ClaimedInterfaceGuard`):** `Autonomous` ↔ `HostControlled` with RAII USB interface release on drop.
+- **`MI_02` release correlation (`ReleaseCorrelation`):** `Balanced` / `StdAhead` / `BragiAhead` for exact USB packet ordering across `MI_00` and `MI_02`.
+- **Host key bridge & virtual key ownership (`KeyBridgeState`, `GrabPhase`, `KeyOwnership`):** Non-blocking `evdev` grab lifecycle (`AwaitingKeysUp` → `Grabbed` / `Backoff`) and per-source (`Evdev`, `BragiRemap`, `Deck(u64)`) reference-counted virtual keys so releasing a key on one source never cuts off another.
+- **RGB compositor (`RgbRenderState`):** `Onboard` / `Static` / `Animating` owned atomically inside `RgbCompositor`.
+- **Stream Deck manager (`DeckDirty`, `DeckScreen`, `KeepAliveState`):** Explicit dirty flags, `Normal` vs `Toast { expires_at }` screen state, and optional keep-alive scheduling.
 
 ## Layered RGB compositor & LED calibration
 

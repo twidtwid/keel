@@ -2,10 +2,15 @@
 
 [![CI](https://github.com/twidtwid/keel/actions/workflows/ci.yml/badge.svg)](https://github.com/twidtwid/keel/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Rust 1.88+](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](Cargo.toml)
+
+![keel — Unified Rust daemon for Corsair RGB, LampArray, and Stream Decks](assets/social-preview.png)
 
 A lightweight, event-driven Rust daemon and CLI for **Corsair Bragi RGB keyboards**, **USB HID LampArray peripherals**, and **Stream Deck–class devices** built specifically for [Omarchy](https://omarchy.org/) (`x86_64` and `aarch64`).
 
 Single stripped binary (~2.5 MB), zero C/Qt/libusb runtime dependencies, ~0% idle CPU via `poll`/`inotify`/`signalfd`, and strictly volatile RGB control.
+
+> **Disclaimer:** Unofficial open-source hobby project. Not affiliated with or endorsed by Corsair, Elgato, or Omarchy. All protocol implementations are clean-room MIT Rust, strictly volatile (never writing to keyboard flash or onboard profiles), and provided as-is.
 
 ## Features
 
@@ -32,6 +37,27 @@ Single stripped binary (~2.5 MB), zero C/Qt/libusb runtime dependencies, ~0% idl
 | **Elgato Stream Deck Mini** (v1 / v2 / v3) | `0fd9:0063`, `0090`, `00b3` | 3×2×80 px keys |
 
 Keel's core traits (`RgbDevice`, `DeckDevice`, `BragiProfile`, `DeckSpec`) are hardware-agnostic; adding a new Corsair Bragi keyboard or Stream Deck model is a small table entry. See [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## Stream Deck previews
+
+Generated directly by `keel preview` using Keel's built-in pure-Rust vector renderer (`tiny-skia`, `fontdue`, `resvg`):
+
+<table>
+  <tr>
+    <td align="center" valign="bottom">
+      <img src="assets/decks/galleon-100-sd.png" alt="Corsair Galleon 100 SD preview" width="220"><br>
+      <sub><strong>Corsair Galleon 100 SD</strong><br>720×384 OLED + 3×4×160 px keys + 2 LampArray dials</sub>
+    </td>
+    <td align="center" valign="bottom">
+      <img src="assets/decks/stream-deck-plus.png" alt="Elgato Stream Deck+ preview" width="320"><br>
+      <sub><strong>Elgato Stream Deck+</strong><br>800×100 touch strip + 4×2×120 px keys + 4 dials</sub>
+    </td>
+    <td align="center" valign="bottom">
+      <img src="assets/decks/stream-deck-mini.png" alt="Elgato Stream Deck Mini preview" width="180"><br>
+      <sub><strong>Elgato Stream Deck Mini</strong><br>3×2×80 px keys (Gen1 BMP & Gen2)</sub>
+    </td>
+  </tr>
+</table>
 
 ## Installation (Omarchy)
 
@@ -88,6 +114,8 @@ See [docs/CONFIGURATION.md](docs/CONFIGURATION.md) for custom Stream Deck pages,
 
 ## CLI reference
 
+All client commands accept `[--socket PATH]` (defaults to `$XDG_RUNTIME_DIR/keel.sock`) and `[--json]`:
+
 ```bash
 keel daemon [--config PATH] [--socket PATH] [--exclude SLUG]...
 keel status [--json]
@@ -95,12 +123,13 @@ keel check [--config PATH] [--json]
 keel rgb set theme [--style palette|gradient|duotone|accent] [--brightness 0..100]
 keel rgb set onboard
 keel rgb set '#7aa2f7'
+keel rgb brightness <up|down|+N|-N|0..100> [STEP] [--json]
 keel rgb pulse green [--style ripple|sweep|heartbeat|breathe] [--origin KEY] [--cycles 2] [--duration 2.2]
 keel rgb key F13,Esc orange [--effect steady|pulse] [--duration 10]
 keel rgb clear
 keel page <NAME|next|prev> [--device SLUG]
 keel screen notify "Build" "Tests passed" [--duration 4] [--device SLUG]
-keel preview --device galleon-100-sd [--page Media] --out preview.png
+keel preview --device galleon-100-sd [--page Media] [--config PATH] --out preview.png
 keel reload
 ```
 
@@ -139,4 +168,4 @@ cargo test --workspace
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT — see [LICENSE](LICENSE). Contributions are governed by our [Code of Conduct](CODE_OF_CONDUCT.md) and [clean-room MIT guidelines](CONTRIBUTING.md).

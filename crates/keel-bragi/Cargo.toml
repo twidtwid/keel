@@ -3,6 +3,9 @@ name = "keel-bragi"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Clean-room Corsair Bragi v1.5 volatile RGB and MI_02 key-bridge driver for keel"
 
 [dependencies]
 anyhow.workspace = true

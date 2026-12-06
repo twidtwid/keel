@@ -3,6 +3,9 @@ name = "keel-lamparray"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Pure-Rust USB HID LampArray (Usage Page 0x59) parser and Linux usbdevfs driver for keel"
 
 [dependencies]
 anyhow.workspace = true

@@ -8,9 +8,9 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-/// Max time a `hidraw10` standard-HID release stays eligible to match a `hidraw12` all-zeroes release.
+/// Max time an `MI_00` standard-HID release stays eligible to match an `MI_02` all-zeroes release.
 const STD_RELEASE_MATCH_WINDOW: Duration = Duration::from_millis(20);
-/// Grace period when `hidraw12` all-zeroes arrives while standard keys are still held on `hidraw10`,
+/// Grace period when `MI_02` all-zeroes arrives while standard keys are still held on `MI_00`,
 /// absorbing the rare case where `MI_02` beats `MI_00` by ~0.5–2 ms on the USB bus.
 const PENDING_RELEASE_GRACE: Duration = Duration::from_millis(4);
 
@@ -58,7 +58,7 @@ pub fn parse_bragi_physical_key(name: &str) -> Option<u8> {
     }
 }
 
-/// Returns the standard USB HID modifier bit (`report[1]` on `hidraw10`) corresponding
+/// Returns the standard USB HID modifier bit (`report[1]` on `MI_00`) corresponding
 /// to a Bragi physical modifier key, if any.
 #[must_use]
 pub const fn standard_hid_modifier_bit(bragi_index: u8) -> Option<u8> {
@@ -90,7 +90,7 @@ enum ReleaseCorrelation {
 }
 
 /// Pure stateful decoder for 64-byte Corsair Bragi MI_02 key-event reports (`report[3] == 0x02`),
-/// correlated with standard HID NKRO/6KRO reports from MI_00 (`hidraw10`).
+/// correlated with standard HID NKRO/6KRO reports from `MI_00`.
 ///
 /// Corsair Bragi v1.5 firmware (e.g. Galleon 100 SD fw 2.3.88) emits single-key pulse reports on
 /// `MI_02`: each physical key press sets only the newly pressed key's bit, and each physical key
@@ -133,7 +133,7 @@ impl BragiBitmapTracker {
         self.correlation = ReleaseCorrelation::Balanced;
     }
 
-    /// Feed a raw report read from the standard USB HID keyboard endpoint (`MI_00`, `hidraw10`).
+    /// Feed a raw report read from the standard USB HID keyboard endpoint (`MI_00`).
     /// Tracks active modifiers, total held standard keys, and standard key releases across
     /// NKRO (`Report ID 0x01`), 6KRO/BIOS array (`Report ID 0x08`), and Consumer Control (`0x02`).
     pub fn feed_std_hid_report(&mut self, report: &[u8], now: Instant) {
@@ -213,7 +213,7 @@ impl BragiBitmapTracker {
         kbd + u32::from(self.prev_consumer != [0, 0])
     }
 
-    /// Returns `true` if `MI_00` (`hidraw10`) already has this key or modifier active
+    /// Returns `true` if `MI_00` already has this key or modifier active
     /// (meaning Corsair firmware did NOT suppress it from standard USB HID).
     #[must_use]
     pub fn std_hid_already_has(&self, bragi_index: u8) -> bool {
@@ -564,7 +564,7 @@ impl BragiKeySource {
         }
     }
 
-    /// Non-blockingly drain standard HID keyboard reports from `MI_00` (`hidraw10`).
+    /// Non-blockingly drain standard HID keyboard reports from `MI_00`.
     pub fn poll_std_hid(&mut self, now: Instant) {
         if let Some(kbd) = &mut self.kbd_observer {
             let mut buf = [0u8; 64];
@@ -654,7 +654,7 @@ mod tests {
     fn decodes_galleon_alt_and_win_bitmap_events() {
         let mut tracker = BragiBitmapTracker::new();
 
-        // Observed Left Alt press on hidraw12: [(3, 0x02), (17, 0x08)]
+        // Observed Left Alt press on MI_02: [(3, 0x02), (17, 0x08)]
         let rep = bragi_report(Some(BRAGI_KEY_LEFT_ALT));
         assert_eq!(
             tracker.decode(&rep),
@@ -674,7 +674,7 @@ mod tests {
             }]
         );
 
-        // Observed Left Win press on hidraw12: [(3, 0x02), (17, 0x10)]
+        // Observed Left Win press on MI_02: [(3, 0x02), (17, 0x10)]
         let win = bragi_report(Some(BRAGI_KEY_LEFT_META));
         assert_eq!(
             tracker.decode(&win),
@@ -690,7 +690,7 @@ mod tests {
         let mut tracker = BragiBitmapTracker::new();
         let t0 = Instant::now();
 
-        // 1. Press & hold Command (physical left-alt = 0x6b, suppressed from hidraw10)
+        // 1. Press & hold Command (physical left-alt = 0x6b, suppressed from MI_00)
         assert_eq!(
             tracker.decode_remapped(&bragi_report(Some(BRAGI_KEY_LEFT_ALT)), is_mac_remap, t0),
             vec![BragiKeyEvent {
@@ -699,7 +699,7 @@ mod tests {
             }]
         );
 
-        // 2. Tap Tab #1 while still holding Command: hidraw10 sets Tab, hidraw12 pulses ONLY Tab (0x2b)
+        // 2. Tap Tab #1 while still holding Command: MI_00 sets Tab, MI_02 pulses ONLY Tab (0x2b)
         let t1 = t0 + Duration::from_millis(500);
         tracker.feed_std_hid_report(&std_report(0, Some((7, 0x08))), t1);
         assert!(
@@ -708,7 +708,7 @@ mod tests {
                 .is_empty()
         );
 
-        // 3. Release Tab #1: hidraw10 clears Tab, hidraw12 sends all-zeroes -> Command MUST stay held!
+        // 3. Release Tab #1: MI_00 clears Tab, MI_02 sends all-zeroes -> Command MUST stay held!
         let t2 = t1 + Duration::from_millis(100);
         tracker.feed_std_hid_report(&std_report(0, None), t2);
         assert!(
@@ -733,7 +733,7 @@ mod tests {
                 .is_empty()
         );
 
-        // 5. Release Command: hidraw10 unchanged, hidraw12 sends all-zeroes -> immediate release!
+        // 5. Release Command: MI_00 unchanged, MI_02 sends all-zeroes -> immediate release!
         let t5 = t4 + Duration::from_millis(300);
         assert_eq!(
             tracker.decode_remapped(&bragi_report(None), is_mac_remap, t5),
@@ -746,7 +746,7 @@ mod tests {
     }
 
     #[test]
-    fn cancels_deferred_release_when_hidraw12_beats_hidraw10_by_1ms() {
+    fn cancels_deferred_release_when_mi02_beats_mi00_by_1ms() {
         let mut tracker = BragiBitmapTracker::new();
         let t0 = Instant::now();
 
@@ -766,7 +766,7 @@ mod tests {
                 .is_empty()
         );
 
-        // Tab released, but hidraw12 all-zeroes arrives 1ms BEFORE hidraw10 clears Tab!
+        // Tab released, but MI_02 all-zeroes arrives 1ms BEFORE MI_00 clears Tab!
         let t2 = t1 + Duration::from_millis(80);
         assert!(
             tracker
@@ -775,7 +775,7 @@ mod tests {
         );
         assert!(tracker.next_deadline().is_some());
 
-        // 1ms later hidraw10 clears Tab -> cancels pending Command release!
+        // 1ms later MI_00 clears Tab -> cancels pending Command release!
         let t3 = t2 + Duration::from_millis(1);
         tracker.feed_std_hid_report(&std_report(0, None), t3);
         assert!(tracker.next_deadline().is_none());
@@ -806,7 +806,7 @@ mod tests {
         tracker.feed_std_hid_report(&std_report(0, Some((7, 0x08))), t1);
         tracker.decode_remapped(&bragi_report(Some(0x2b)), is_mac_remap, t1);
 
-        // User releases Command while Tab is still held on hidraw10
+        // User releases Command while Tab is still held on MI_00
         let t2 = t1 + Duration::from_millis(50);
         assert!(
             tracker

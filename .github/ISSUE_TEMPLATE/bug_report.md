@@ -15,7 +15,7 @@ A concise description of what happened and what you expected.
 - Connected hardware (`lsusb | grep -iE 'corsair|elgato|1b1c|0fd9'`):
 
 ## Diagnostics
-Please attach the output of:
+Please attach the output of (feel free to redact `"serial"`):
 ```bash
 keel status --json
 journalctl --user -u keel.service -n 50 --no-pager

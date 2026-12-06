@@ -23,7 +23,7 @@ Omarchy writes the active palette to `~/.local/state/omarchy/current/theme/color
 ## Runtime dependencies
 
 `keel` itself has zero C/Qt/libusb shared-library dependencies beyond glibc, and relies on standard Omarchy desktop utilities on `PATH`:
-- `hyprctl`, `omarchy-shell`, `omarchy-audio-output-volume`, `omarchy-audio-output-sink`, `pactl` (with `wpctl` fallback), and `uwsm-app`
+- `hyprctl`, `omarchy-shell`, `omarchy-audio-output-volume`, `omarchy-audio-output-sink`, `omarchy-audio-output-switch`, `pactl` (with `wpctl` fallback), `omacalc`, and `uwsm-app`
 - One system TTF font under `/usr/share/fonts/` (`NotoSans`, `DejaVuSans`, `JetBrainsMonoNerdFont`, or `AdwaitaSans`)
 
 ## Daemon & `uwsm-app` signal-mask rule

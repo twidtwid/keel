@@ -23,9 +23,9 @@ left-alt = "left-meta"
 left-meta = "left-alt"
 ```
 
-- **Source keys (left side):** `left-ctrl`, `left-shift`, `left-alt`, `left-meta`, `right-ctrl`, `right-shift`, `right-alt`, `right-meta` (plus `0x..` or numeric Bragi bitmap indices).
-- **Target keys (right side):** Any key supported by `VirtualKeypad` (`left-meta`, `left-alt`, `left-ctrl`, `left-shift`, right variants, `kp0`–`kp9`, `kpdot`, `kpenter`, `kpplus`, `kpminus`, `kpasterisk`, `kpslash`, `esc`, `enter`, `space`, `backspace`, `tab`, `up`, `down`, `left`, `right`, `f1`–`f13`).
-- Keys that still arrive on standard USB HID `MI_00` (`0x69..=0x70` modifiers) are never double-emitted.
+- **Source keys (left side):** Any key resolved by `keel-bragi`'s keymap (`left-ctrl`, `left-shift`, `left-alt`, `left-meta`, right variants, `a`–`z`, `0`–`9`, `f1`–`f15`, `caps`, nav/punctuation keys, `led:N`, or raw `0x..` / numeric Bragi bitmap indices).
+- **Target keys (right side):** Any virtual key supported by `parse_key_code()` (`left-meta`, `left-alt`, `left-ctrl`, `left-shift`, right variants, `a`–`z`, `0`–`9`, punctuation, `caps-lock`, `esc`, `enter`, `space`, `backspace`, `tab`, `insert`/`delete`/`home`/`end`/`page-up`/`page-down`, `up`/`down`/`left`/`right`, `print`/`scroll-lock`/`pause`/`menu`, `kp0`–`kp9`/`kpdot`/`kpenter`/`kpplus`/`kpminus`/`kpasterisk`/`kpslash`, and `f1`–`f24`).
+- Both modifier keys (`0x69..=0x70`) and standard USB HID key usages (`0x04..=0x65`) that still arrive on standard USB HID `MI_00` (NKRO `Report ID 0x01` or 6KRO `Report ID 0x08`) are never double-emitted.
 
 ## `[omarchy]`
 
