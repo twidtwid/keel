@@ -1,0 +1,50 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/keel-core",
+    "crates/keel-bragi",
+    "crates/keel-lamparray",
+    "crates/keel-streamdeck",
+    "crates/keel-render",
+    "crates/keel",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/twidtwid/keel"
+homepage = "https://github.com/twidtwid/keel"
+description = "Unified, event-driven Rust daemon and CLI for Corsair RGB keyboards, HID LampArray dials, and Stream Deck devices on Omarchy"
+keywords = ["omarchy", "hyprland", "corsair", "streamdeck", "rgb"]
+categories = ["command-line-utilities", "hardware-support"]
+rust-version = "1.88"
+
+[workspace.dependencies]
+anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+evdev = "0.13"
+fontdue = "0.9"
+getrandom = "0.4"
+image = { version = "0.25", default-features = false, features = ["png"] }
+jpeg-encoder = "0.6"
+libc = "0.2"
+nix = { version = "0.31", features = ["fs", "inotify", "ioctl", "poll", "process", "signal", "socket"] }
+pico-args = "0.5"
+resvg = { version = "0.48", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+tiny-skia = "0.12"
+toml = "0.9"
+
+keel-core = { path = "crates/keel-core" }
+keel-bragi = { path = "crates/keel-bragi" }
+keel-lamparray = { path = "crates/keel-lamparray" }
+keel-streamdeck = { path = "crates/keel-streamdeck" }
+keel-render = { path = "crates/keel-render" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

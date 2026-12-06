@@ -1,0 +1,307 @@
+use crate::descriptor::LampArrayReportIds;
+use crate::protocol::{LampArrayAttributes, build_control_report, build_multi_update_reports};
+use anyhow::{Context, Result, bail};
+use keel_core::{DeviceId, Rgb, RgbDevice, RgbKind, RgbSpec};
+use std::fs::{self, File, OpenOptions};
+use std::os::fd::AsRawFd;
+use std::path::{Path, PathBuf};
+
+#[repr(C)]
+struct UsbdevfsCtrlTransfer {
+    b_request_type: u8,
+    b_request: u8,
+    w_value: u16,
+    w_index: u16,
+    w_length: u16,
+    timeout: u32,
+    data: *mut libc::c_void,
+}
+
+// Linux <linux/usbdevice_fs.h> ioctl constants (portable across x86_64 and aarch64).
+const fn ioc(dir: u32, ty: u8, nr: u8, size: usize) -> libc::c_ulong {
+    (((dir as u64) << 30) | ((size as u64) << 16) | ((ty as u64) << 8) | (nr as u64))
+        as libc::c_ulong
+}
+
+const USBDEVFS_CONTROL: libc::c_ulong =
+    ioc(3, b'U', 0, std::mem::size_of::<UsbdevfsCtrlTransfer>());
+const USBDEVFS_CLAIMINTERFACE: libc::c_ulong = ioc(2, b'U', 15, std::mem::size_of::<u32>());
+const USBDEVFS_RELEASEINTERFACE: libc::c_ulong = ioc(2, b'U', 16, std::mem::size_of::<u32>());
+
+const HID_REQ_GET_REPORT: u8 = 0x01;
+const HID_REQ_SET_REPORT: u8 = 0x09;
+const USB_REQ_GET_DESCRIPTOR: u8 = 0x06;
+const HID_DT_REPORT: u16 = 0x2200;
+const HID_REPORT_TYPE_FEATURE: u16 = 0x0300;
+const CTRL_TIMEOUT_MS: u32 = 1000;
+
+#[derive(Debug, Clone, Copy)]
+pub struct LampArrayTarget {
+    pub slug: &'static str,
+    pub name: &'static str,
+    pub vid: u16,
+    pub pid: u16,
+    pub interface: u8,
+    pub kind: RgbKind,
+}
+
+pub const KNOWN_TARGETS: &[LampArrayTarget] = &[LampArrayTarget {
+    slug: "galleon-100-sd-dials",
+    name: "Corsair Galleon 100 SD Dial Rings",
+    vid: 0x1b1c,
+    pid: 0x2b18,
+    interface: 3,
+    kind: RgbKind::DialRings,
+}];
+
+/// Linux `usbdevfs` HID LampArray driver — bypasses `usbhid` (which ignores feature-only
+/// LampArray interfaces) with zero external C library dependencies.
+pub struct UsbLampArrayDevice {
+    spec: RgbSpec,
+    interface: u32,
+    file: File,
+    ids: LampArrayReportIds,
+    claimed: bool,
+    host_control: bool,
+}
+
+pub fn discover() -> Vec<UsbLampArrayDevice> {
+    let mut found = Vec::new();
+    let Ok(entries) = fs::read_dir("/sys/bus/usb/devices") else {
+        return found;
+    };
+
+    for entry in entries.filter_map(|e| e.ok()) {
+        let dir = entry.path();
+        let (Ok(vid_s), Ok(pid_s), Ok(bus_s), Ok(dev_s)) = (
+            fs::read_to_string(dir.join("idVendor")),
+            fs::read_to_string(dir.join("idProduct")),
+            fs::read_to_string(dir.join("busnum")),
+            fs::read_to_string(dir.join("devnum")),
+        ) else {
+            continue;
+        };
+
+        let Ok(vid) = u16::from_str_radix(vid_s.trim(), 16) else {
+            continue;
+        };
+        let Ok(pid) = u16::from_str_radix(pid_s.trim(), 16) else {
+            continue;
+        };
+        let (Ok(bus), Ok(devnum)) = (bus_s.trim().parse::<u32>(), dev_s.trim().parse::<u32>())
+        else {
+            continue;
+        };
+
+        for target in KNOWN_TARGETS
+            .iter()
+            .filter(|t| t.vid == vid && t.pid == pid)
+        {
+            let usb_path = PathBuf::from(format!("/dev/bus/usb/{bus:03}/{devnum:03}"));
+            match UsbLampArrayDevice::open(target, &usb_path) {
+                Ok(dev) => found.push(dev),
+                Err(err) => {
+                    eprintln!(
+                        "keel-lamparray: skipping {} ({}): {err}",
+                        target.name,
+                        usb_path.display()
+                    );
+                }
+            }
+        }
+    }
+
+    found
+}
+
+impl UsbLampArrayDevice {
+    pub fn open(target: &LampArrayTarget, usb_path: &Path) -> Result<Self> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(usb_path)
+            .with_context(|| {
+                format!(
+                    "failed to open {} (check udev uaccess rules)",
+                    usb_path.display()
+                )
+            })?;
+
+        let iface = u32::from(target.interface);
+        claim_interface(file.as_raw_fd(), iface)?;
+
+        let result = (|| -> Result<(LampArrayReportIds, LampArrayAttributes)> {
+            let mut desc_buf = [0u8; 512];
+            let n = ctrl_transfer(
+                file.as_raw_fd(),
+                0x81,
+                USB_REQ_GET_DESCRIPTOR,
+                HID_DT_REPORT,
+                u16::from(target.interface),
+                &mut desc_buf,
+            )
+            .context("GET_DESCRIPTOR(HID Report) failed")?;
+            let ids = LampArrayReportIds::parse_hid_descriptor(&desc_buf[..n])?;
+
+            let mut attr_buf = [0u8; 64];
+            let n = ctrl_transfer(
+                file.as_raw_fd(),
+                0xa1,
+                HID_REQ_GET_REPORT,
+                HID_REPORT_TYPE_FEATURE | u16::from(ids.attributes),
+                u16::from(target.interface),
+                &mut attr_buf,
+            )
+            .context("GET_REPORT(LampArrayAttributes) failed")?;
+            let attrs = LampArrayAttributes::parse(&attr_buf[..n])?;
+            Ok((ids, attrs))
+        })();
+
+        match result {
+            Ok((ids, attrs)) => Ok(Self {
+                spec: RgbSpec {
+                    id: DeviceId(format!("lamparray:{}", target.slug)),
+                    name: target.name.to_string(),
+                    vid: target.vid,
+                    pid: target.pid,
+                    kind: target.kind,
+                    led_count: usize::from(attrs.lamp_count),
+                    firmware: None,
+                    volatile_only: true,
+                },
+                interface: iface,
+                file,
+                ids,
+                claimed: true,
+                host_control: false,
+            }),
+            Err(err) => {
+                let _ = release_interface(file.as_raw_fd(), iface);
+                Err(err)
+            }
+        }
+    }
+
+    fn set_feature_report(&self, report_id: u8, payload: &mut [u8]) -> Result<()> {
+        ctrl_transfer(
+            self.file.as_raw_fd(),
+            0x21,
+            HID_REQ_SET_REPORT,
+            HID_REPORT_TYPE_FEATURE | u16::from(report_id),
+            self.interface as u16,
+            payload,
+        )?;
+        Ok(())
+    }
+}
+
+impl RgbDevice for UsbLampArrayDevice {
+    fn spec(&self) -> &RgbSpec {
+        &self.spec
+    }
+
+    fn is_acquired(&self) -> bool {
+        self.host_control
+    }
+
+    fn acquire(&mut self) -> Result<()> {
+        if self.host_control {
+            return Ok(());
+        }
+        let mut report = build_control_report(self.ids.control, false);
+        self.set_feature_report(self.ids.control, &mut report)
+            .context("failed to enter LampArray host mode")?;
+        self.host_control = true;
+        Ok(())
+    }
+
+    fn write_frame(&mut self, leds: &[Rgb]) -> Result<()> {
+        if leds.len() != self.spec.led_count {
+            bail!(
+                "expected {} lamps for {}, got {}",
+                self.spec.led_count,
+                self.spec.name,
+                leds.len()
+            );
+        }
+        if !self.host_control {
+            self.acquire()?;
+        }
+        for mut report in build_multi_update_reports(self.ids.multi_update, leds) {
+            self.set_feature_report(self.ids.multi_update, &mut report)
+                .context("LampMultiUpdateReport failed")?;
+        }
+        Ok(())
+    }
+
+    fn release(&mut self) -> Result<()> {
+        if !self.host_control {
+            return Ok(());
+        }
+        let mut report = build_control_report(self.ids.control, true);
+        let res = self.set_feature_report(self.ids.control, &mut report);
+        self.host_control = false;
+        res
+    }
+}
+
+impl Drop for UsbLampArrayDevice {
+    fn drop(&mut self) {
+        let _ = self.release();
+        if self.claimed {
+            let _ = release_interface(self.file.as_raw_fd(), self.interface);
+            self.claimed = false;
+        }
+    }
+}
+
+fn claim_interface(fd: i32, iface: u32) -> Result<()> {
+    let mut n = iface;
+    // SAFETY: USBDEVFS_CLAIMINTERFACE takes a pointer to an unsigned int interface number.
+    let rc = unsafe { libc::ioctl(fd, USBDEVFS_CLAIMINTERFACE, &mut n as *mut u32) };
+    if rc < 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("USBDEVFS_CLAIMINTERFACE({iface}) failed"));
+    }
+    Ok(())
+}
+
+fn release_interface(fd: i32, iface: u32) -> Result<()> {
+    let mut n = iface;
+    // SAFETY: USBDEVFS_RELEASEINTERFACE takes a pointer to an unsigned int interface number.
+    let rc = unsafe { libc::ioctl(fd, USBDEVFS_RELEASEINTERFACE, &mut n as *mut u32) };
+    if rc < 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("USBDEVFS_RELEASEINTERFACE({iface}) failed"));
+    }
+    Ok(())
+}
+
+fn ctrl_transfer(
+    fd: i32,
+    b_request_type: u8,
+    b_request: u8,
+    w_value: u16,
+    w_index: u16,
+    buf: &mut [u8],
+) -> Result<usize> {
+    let mut ctrl = UsbdevfsCtrlTransfer {
+        b_request_type,
+        b_request,
+        w_value,
+        w_index,
+        w_length: u16::try_from(buf.len()).context("control transfer buffer > u16::MAX")?,
+        timeout: CTRL_TIMEOUT_MS,
+        data: buf.as_mut_ptr().cast::<libc::c_void>(),
+    };
+    // SAFETY: `ctrl` points to valid mutable buffer `buf` for the duration of the ioctl.
+    let rc = unsafe { libc::ioctl(fd, USBDEVFS_CONTROL, &mut ctrl as *mut UsbdevfsCtrlTransfer) };
+    if rc < 0 {
+        return Err(std::io::Error::last_os_error()).with_context(|| {
+            format!(
+                "USBDEVFS_CONTROL(req=0x{b_request:02x}, wValue=0x{w_value:04x}, iface={w_index}) failed"
+            )
+        });
+    }
+    Ok(rc as usize)
+}

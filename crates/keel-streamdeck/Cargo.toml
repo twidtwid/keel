@@ -1,0 +1,10 @@
+[package]
+name = "keel-streamdeck"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+keel-core.workspace = true
+libc.workspace = true

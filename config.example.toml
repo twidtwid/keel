@@ -1,0 +1,37 @@
+# Keel configuration (~/.config/keel/config.toml)
+# Changes are hot-reloaded automatically by `keel daemon`.
+
+[rgb]
+# Default resting mode:
+#   "theme"   - live-sync with Omarchy's active theme (~/.local/state/omarchy/current/theme/colors.toml)
+#   "solid"   - fixed static color (uses `color` below)
+#   "onboard" - leave the keyboard in its hardware profile at rest; only claim host mode during timed pulses/signals
+mode = "theme"
+
+# Style used when mode = "theme":
+#   "palette"  - multi-zone theme palette (midnight base alphas, magenta modifiers, cyan nav/Enter, accent F-row, red Esc, tri-gradient lightbar & dials)
+#   "gradient" - smooth full-board horizontal gradient across magenta -> accent -> cyan
+#   "duotone"  - calibrated two-tone (deep theme base alphas, vivid accent frame)
+#   "accent"   - all LEDs in the calibrated theme accent color
+style = "palette"
+
+# Static color used when mode = "solid" (hex #rrggbb or named color)
+color = "#7aa2f7"
+
+# Master RGB brightness (0..100)
+brightness = 85
+
+# Also drive HID LampArray dial rings (e.g. Corsair Galleon 100 SD MI_03)
+dial_rings = true
+
+# Optional: bridge Corsair Bragi MI_02 vendor key events to uinput while holding
+# host lighting mode (mode 2). Restores onboard Web Hub remaps (like macOS Command/Option
+# swap) that Corsair firmware suppresses from standard USB HID in mode 2, without touching
+# your onboard profile. Keys not suppressed from standard HID are never double-emitted.
+# [rgb.host_key_remaps]
+# left-alt = "left-meta"
+# left-meta = "left-alt"
+
+[omarchy]
+# Override path to Omarchy's active colors.toml (optional; auto-detected by default)
+# theme_file = "~/.local/state/omarchy/current/theme/colors.toml"

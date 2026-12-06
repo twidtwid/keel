@@ -1,0 +1,427 @@
+use anyhow::{Context, Result};
+use evdev::uinput::VirtualDevice;
+use evdev::{AttributeSet, EventType, InputEvent, KeyCode};
+use std::collections::BTreeSet;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Mutex, OnceLock};
+
+/// Virtual `uinput` keypad / modifier bridge.
+pub struct VirtualKeypad {
+    dev: Option<VirtualDevice>,
+    held: BTreeSet<KeyCode>,
+}
+
+impl VirtualKeypad {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            dev: None,
+            held: BTreeSet::new(),
+        }
+    }
+
+    /// Pre-create the virtual uinput device so Hyprland registers it before the first keypress.
+    pub fn warm(&mut self) -> Result<()> {
+        let _ = self.ensure_open()?;
+        Ok(())
+    }
+
+    fn ensure_open(&mut self) -> Result<&mut VirtualDevice> {
+        if self.dev.is_none() {
+            let mut keys = AttributeSet::<KeyCode>::new();
+            for code in SUPPORTED_KEYS {
+                keys.insert(*code);
+            }
+            let dev = VirtualDevice::builder()?
+                .name("Keel Virtual Keypad")
+                .with_keys(&keys)?
+                .build()
+                .context("failed to create /dev/uinput virtual keypad (check uinput module & uaccess rules)")?;
+            self.dev = Some(dev);
+        }
+        Ok(self.dev.as_mut().expect("initialized above"))
+    }
+
+    pub fn set_key(&mut self, name: &str, pressed: bool) -> Result<()> {
+        let Some(code) = parse_key_code(name) else {
+            anyhow::bail!("unsupported virtual key '{name}'");
+        };
+        let dev = self.ensure_open()?;
+        let ev = InputEvent::new(EventType::KEY.0, code.0, i32::from(pressed));
+        dev.emit(&[ev])?;
+        if pressed {
+            self.held.insert(code);
+        } else {
+            self.held.remove(&code);
+        }
+        Ok(())
+    }
+
+    pub fn release_all(&mut self) {
+        if self.held.is_empty() {
+            return;
+        }
+        let to_release: Vec<KeyCode> = std::mem::take(&mut self.held).into_iter().collect();
+        if let Some(dev) = self.dev.as_mut() {
+            let evs: Vec<InputEvent> = to_release
+                .into_iter()
+                .map(|c| InputEvent::new(EventType::KEY.0, c.0, 0))
+                .collect();
+            let _ = dev.emit(&evs);
+        }
+    }
+}
+
+const SUPPORTED_KEYS: &[KeyCode] = &[
+    KeyCode::KEY_KP0,
+    KeyCode::KEY_KP1,
+    KeyCode::KEY_KP2,
+    KeyCode::KEY_KP3,
+    KeyCode::KEY_KP4,
+    KeyCode::KEY_KP5,
+    KeyCode::KEY_KP6,
+    KeyCode::KEY_KP7,
+    KeyCode::KEY_KP8,
+    KeyCode::KEY_KP9,
+    KeyCode::KEY_KPDOT,
+    KeyCode::KEY_KPENTER,
+    KeyCode::KEY_KPPLUS,
+    KeyCode::KEY_KPMINUS,
+    KeyCode::KEY_KPASTERISK,
+    KeyCode::KEY_KPSLASH,
+    KeyCode::KEY_ESC,
+    KeyCode::KEY_ENTER,
+    KeyCode::KEY_SPACE,
+    KeyCode::KEY_BACKSPACE,
+    KeyCode::KEY_TAB,
+    KeyCode::KEY_UP,
+    KeyCode::KEY_DOWN,
+    KeyCode::KEY_LEFT,
+    KeyCode::KEY_RIGHT,
+    KeyCode::KEY_F1,
+    KeyCode::KEY_F2,
+    KeyCode::KEY_F3,
+    KeyCode::KEY_F4,
+    KeyCode::KEY_F5,
+    KeyCode::KEY_F6,
+    KeyCode::KEY_F7,
+    KeyCode::KEY_F8,
+    KeyCode::KEY_F9,
+    KeyCode::KEY_F10,
+    KeyCode::KEY_F11,
+    KeyCode::KEY_F12,
+    KeyCode::KEY_F13,
+    KeyCode::KEY_LEFTCTRL,
+    KeyCode::KEY_RIGHTCTRL,
+    KeyCode::KEY_LEFTSHIFT,
+    KeyCode::KEY_RIGHTSHIFT,
+    KeyCode::KEY_LEFTALT,
+    KeyCode::KEY_RIGHTALT,
+    KeyCode::KEY_LEFTMETA,
+    KeyCode::KEY_RIGHTMETA,
+];
+
+fn parse_key_code(name: &str) -> Option<KeyCode> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "kp0" => Some(KeyCode::KEY_KP0),
+        "kp1" => Some(KeyCode::KEY_KP1),
+        "kp2" => Some(KeyCode::KEY_KP2),
+        "kp3" => Some(KeyCode::KEY_KP3),
+        "kp4" => Some(KeyCode::KEY_KP4),
+        "kp5" => Some(KeyCode::KEY_KP5),
+        "kp6" => Some(KeyCode::KEY_KP6),
+        "kp7" => Some(KeyCode::KEY_KP7),
+        "kp8" => Some(KeyCode::KEY_KP8),
+        "kp9" => Some(KeyCode::KEY_KP9),
+        "kpdot" | "kp." => Some(KeyCode::KEY_KPDOT),
+        "kpenter" => Some(KeyCode::KEY_KPENTER),
+        "kpplus" => Some(KeyCode::KEY_KPPLUS),
+        "kpminus" => Some(KeyCode::KEY_KPMINUS),
+        "kpasterisk" => Some(KeyCode::KEY_KPASTERISK),
+        "kpslash" => Some(KeyCode::KEY_KPSLASH),
+        "esc" | "escape" => Some(KeyCode::KEY_ESC),
+        "enter" | "return" => Some(KeyCode::KEY_ENTER),
+        "space" => Some(KeyCode::KEY_SPACE),
+        "backspace" => Some(KeyCode::KEY_BACKSPACE),
+        "tab" => Some(KeyCode::KEY_TAB),
+        "up" => Some(KeyCode::KEY_UP),
+        "down" => Some(KeyCode::KEY_DOWN),
+        "left" => Some(KeyCode::KEY_LEFT),
+        "right" => Some(KeyCode::KEY_RIGHT),
+        "f1" => Some(KeyCode::KEY_F1),
+        "f2" => Some(KeyCode::KEY_F2),
+        "f3" => Some(KeyCode::KEY_F3),
+        "f4" => Some(KeyCode::KEY_F4),
+        "f5" => Some(KeyCode::KEY_F5),
+        "f6" => Some(KeyCode::KEY_F6),
+        "f7" => Some(KeyCode::KEY_F7),
+        "f8" => Some(KeyCode::KEY_F8),
+        "f9" => Some(KeyCode::KEY_F9),
+        "f10" => Some(KeyCode::KEY_F10),
+        "f11" => Some(KeyCode::KEY_F11),
+        "f12" => Some(KeyCode::KEY_F12),
+        "f13" => Some(KeyCode::KEY_F13),
+        "left-ctrl" | "lctrl" => Some(KeyCode::KEY_LEFTCTRL),
+        "right-ctrl" | "rctrl" => Some(KeyCode::KEY_RIGHTCTRL),
+        "left-shift" | "lshift" => Some(KeyCode::KEY_LEFTSHIFT),
+        "right-shift" | "rshift" => Some(KeyCode::KEY_RIGHTSHIFT),
+        "left-alt" | "lalt" | "left-option" => Some(KeyCode::KEY_LEFTALT),
+        "right-alt" | "ralt" | "right-option" => Some(KeyCode::KEY_RIGHTALT),
+        "left-meta" | "left-win" | "left-super" | "left-cmd" | "lmeta" | "lwin" => {
+            Some(KeyCode::KEY_LEFTMETA)
+        }
+        "right-meta" | "right-win" | "right-super" | "right-cmd" | "rmeta" | "rwin" => {
+            Some(KeyCode::KEY_RIGHTMETA)
+        }
+        _ => None,
+    }
+}
+
+fn spawned_children() -> &'static Mutex<Vec<Child>> {
+    static CHILDREN: OnceLock<Mutex<Vec<Child>>> = OnceLock::new();
+    CHILDREN.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Non-blockingly reap any finished fire-and-forget child processes so `keel`
+/// never accumulates `<defunct>` zombies across long sessions.
+pub fn reap_children() {
+    if let Ok(mut list) = spawned_children().lock() {
+        list.retain_mut(|child| matches!(child.try_wait(), Ok(None)));
+    }
+}
+
+fn spawn_detached(mut cmd: Command) {
+    reap_children();
+    if let Ok(child) = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        && let Ok(mut list) = spawned_children().lock()
+    {
+        list.push(child);
+    }
+}
+
+pub fn spawn_shell(command: &str) {
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", command]);
+    spawn_detached(cmd);
+}
+
+/// Translate portable Hyprland dispatcher names into Omarchy's native Hyprland Lua
+/// dispatch expressions (`o.workspaces.*` and `hl.dsp.*`). Raw `o.*` / `hl.*`
+/// expressions pass through verbatim.
+fn translate_omarchy_hyprland_dispatch(dispatch: &str) -> Option<String> {
+    let trimmed = dispatch.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with("hl.") || trimmed.starts_with("o.") {
+        return Some(trimmed.to_string());
+    }
+
+    let mut parts = trimmed.split_whitespace();
+    let cmd = parts.next()?;
+    let arg = parts.collect::<Vec<_>>().join(" ");
+
+    let lua = match cmd.to_ascii_lowercase().as_str() {
+        "workspace" => match arg.as_str() {
+            "e+1" | "m+1" | "+1" => r#"hl.dsp.focus({ workspace = "m+1" })"#.to_string(),
+            "e-1" | "m-1" | "-1" => r#"hl.dsp.focus({ workspace = "m-1" })"#.to_string(),
+            other => {
+                if let Ok(slot) = other.parse::<u8>()
+                    && (1..=10).contains(&slot)
+                {
+                    format!("o.workspaces.focus({slot})")
+                } else {
+                    let escaped = other.replace('\\', "\\\\").replace('"', "\\\"");
+                    format!(r#"hl.dsp.focus({{ workspace = "{escaped}" }})"#)
+                }
+            }
+        },
+        "togglefloating" => r#"hl.dsp.window.float({ action = "toggle" })"#.to_string(),
+        "fullscreen" => {
+            let mode = if arg == "1" {
+                "maximized"
+            } else {
+                "fullscreen"
+            };
+            format!(r#"hl.dsp.window.fullscreen({{ mode = "{mode}", action = "toggle" }})"#)
+        }
+        "togglespecialworkspace" => {
+            let name = if arg.is_empty() { "scratchpad" } else { &arg };
+            let escaped = name.replace('\\', "\\\\").replace('"', "\\\"");
+            format!(r#"hl.dsp.workspace.toggle_special("{escaped}")"#)
+        }
+        "killactive" => "hl.dsp.window.close()".to_string(),
+        _ => return Some(trimmed.to_string()),
+    };
+    Some(lua)
+}
+
+pub fn spawn_hyprctl(dispatch: &str) {
+    let Some(expr) = translate_omarchy_hyprland_dispatch(dispatch) else {
+        return;
+    };
+    let mut c = Command::new("hyprctl");
+    c.arg("dispatch").arg(expr);
+    spawn_detached(c);
+}
+
+/// Adjust volume through Omarchy's native helper (resolves DSP sinks to physical
+/// output, clamps/unmutes cleanly, and displays the Omarchy volume OSD).
+pub fn adjust_volume(delta_percent: i32) {
+    if delta_percent == 0 {
+        return;
+    }
+    let arg = format!(
+        "{}{}",
+        if delta_percent > 0 { '+' } else { '-' },
+        delta_percent.unsigned_abs()
+    );
+    let _ = Command::new("omarchy-audio-output-volume")
+        .arg(&arg)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+/// Toggle mute through Omarchy's native helper (debounced + OSD).
+pub fn toggle_mute() {
+    let _ = Command::new("omarchy-audio-output-volume")
+        .arg("mute-toggle")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+/// Read current Omarchy physical output sink volume `(percent, muted)`.
+#[must_use]
+pub fn read_system_volume() -> (Option<u8>, bool) {
+    if let Some(sink) = resolve_omarchy_audio_sink()
+        && let Some(res) = read_pactl_sink_volume(&sink)
+    {
+        return res;
+    }
+    // Fallback to PipeWire default sink if pactl / sink resolver isn't available yet.
+    let Ok(out) = Command::new("wpctl")
+        .args(["get-volume", "@DEFAULT_AUDIO_SINK@"])
+        .output()
+    else {
+        return (None, false);
+    };
+    if !out.status.success() {
+        return (None, false);
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let muted = text.contains("[MUTED]");
+    let vol = text
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<f32>().ok())
+        .map(|v| (v * 100.0).round().clamp(0.0, 150.0) as u8);
+    (vol, muted)
+}
+
+fn resolve_omarchy_audio_sink() -> Option<String> {
+    let out = Command::new("omarchy-audio-output-sink").output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let sink = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!sink.is_empty()).then_some(sink)
+}
+
+fn read_pactl_sink_volume(sink: &str) -> Option<(Option<u8>, bool)> {
+    let vol_out = Command::new("pactl")
+        .env("LC_ALL", "C")
+        .args(["get-sink-volume", sink])
+        .output()
+        .ok()?;
+    if !vol_out.status.success() {
+        return None;
+    }
+    let vol_text = String::from_utf8_lossy(&vol_out.stdout);
+    let first_line = vol_text.lines().next().unwrap_or("");
+    let pct = parse_pactl_peak_percent(first_line);
+
+    let mute_out = Command::new("pactl")
+        .env("LC_ALL", "C")
+        .args(["get-sink-mute", sink])
+        .output()
+        .ok();
+    let muted = mute_out
+        .filter(|o| o.status.success())
+        .is_some_and(|o| String::from_utf8_lossy(&o.stdout).contains("yes"));
+
+    Some((pct, muted))
+}
+
+fn parse_pactl_peak_percent(line: &str) -> Option<u8> {
+    line.split_whitespace()
+        .filter_map(|tok| tok.trim_end_matches(',').strip_suffix('%'))
+        .filter_map(|num| num.parse::<u16>().ok())
+        .max()
+        .map(|p| p.min(150) as u8)
+}
+
+/// Control active media through Omarchy's native shell media service (displays OSD
+/// and tracks active MPRIS players without requiring `playerctl`).
+pub fn spawn_media(command: &str) {
+    let method = match command.trim().to_ascii_lowercase().as_str() {
+        "play-pause" | "toggle" => "playPause",
+        "play" => "play",
+        "pause" | "stop" => "pause",
+        "next" => "next",
+        "previous" | "prev" => "previous",
+        "source" | "source-switch" | "source-next" => "sourceSwitch",
+        "source-prev" | "source-previous" => "sourceSwitchPrevious",
+        _ => return,
+    };
+    let mut cmd = Command::new("omarchy-shell");
+    cmd.args(["-q", "media", method]);
+    spawn_detached(cmd);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn translates_omarchy_hyprland_dispatches() {
+        assert_eq!(
+            translate_omarchy_hyprland_dispatch("workspace 2").as_deref(),
+            Some("o.workspaces.focus(2)")
+        );
+        assert_eq!(
+            translate_omarchy_hyprland_dispatch("workspace e+1").as_deref(),
+            Some(r#"hl.dsp.focus({ workspace = "m+1" })"#)
+        );
+        assert_eq!(
+            translate_omarchy_hyprland_dispatch("togglefloating").as_deref(),
+            Some(r#"hl.dsp.window.float({ action = "toggle" })"#)
+        );
+        assert_eq!(
+            translate_omarchy_hyprland_dispatch("fullscreen 0").as_deref(),
+            Some(r#"hl.dsp.window.fullscreen({ mode = "fullscreen", action = "toggle" })"#)
+        );
+        assert_eq!(
+            translate_omarchy_hyprland_dispatch("togglespecialworkspace").as_deref(),
+            Some(r#"hl.dsp.workspace.toggle_special("scratchpad")"#)
+        );
+        assert_eq!(
+            translate_omarchy_hyprland_dispatch("o.workspaces.focus(4)").as_deref(),
+            Some("o.workspaces.focus(4)")
+        );
+    }
+
+    #[test]
+    fn parses_pactl_volume_line() {
+        let line =
+            "Volume: front-left: 44564 /  68% / -10.05 dB,   front-right: 45875 /  70% / -9.30 dB";
+        assert_eq!(parse_pactl_peak_percent(line), Some(70));
+    }
+}

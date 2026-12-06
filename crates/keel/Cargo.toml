@@ -1,0 +1,33 @@
+[package]
+name = "keel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description.workspace = true
+keywords.workspace = true
+categories.workspace = true
+rust-version.workspace = true
+readme = "../../README.md"
+
+[[bin]]
+name = "keel"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+evdev.workspace = true
+keel-bragi.workspace = true
+keel-core.workspace = true
+keel-lamparray.workspace = true
+keel-render.workspace = true
+keel-streamdeck.workspace = true
+nix.workspace = true
+pico-args.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

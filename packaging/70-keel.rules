@@ -1,0 +1,15 @@
+# Grant the active local user session non-root access to supported Corsair
+# keyboards/Stream Deck modules, standalone Elgato Stream Decks, and /dev/uinput.
+
+# Corsair Galleon 100 SD — keyboard (Bragi RGB) and Stream Deck module (HID + LampArray)
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1b1c", ATTRS{idProduct}=="2b0c", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTRS{idVendor}=="1b1c", ATTRS{idProduct}=="2b0c", TAG+="uaccess"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1b1c", ATTRS{idProduct}=="2b18", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTRS{idVendor}=="1b1c", ATTRS{idProduct}=="2b18", TAG+="uaccess"
+
+# Elgato Stream Deck devices (Plus, Mini, MK.2, XL, Neo, etc.)
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="0fd9", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTRS{idVendor}=="0fd9", TAG+="uaccess"
+
+# Virtual keyboard/numpad injection (Phase 2)
+KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinput"
