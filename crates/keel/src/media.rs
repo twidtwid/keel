@@ -24,8 +24,8 @@ pub const VIZ_BARS: usize = 18;
 const AUDIO_SAMPLE_RATE: f32 = 16_000.0;
 /// Samples per Hann-windowed Goertzel analysis frame (~32 ms).
 const AUDIO_FRAME_SAMPLES: usize = 512;
-/// Minimum interval between visualizer UI frames (~12 fps — smooth, calm, low USB/CPU load).
-const VIZ_FRAME_INTERVAL: Duration = Duration::from_millis(85);
+/// Minimum interval between visualizer UI frames (~14 fps — smooth, calm, low USB/CPU load).
+const VIZ_FRAME_INTERVAL: Duration = Duration::from_millis(70);
 /// Interval between `omarchy-shell media status` refreshes while a deck is showing Media.
 const MEDIA_POLL_INTERVAL: Duration = Duration::from_millis(1200);
 /// Maximum cached album art PNGs on disk under `$XDG_CACHE_HOME/keel/art`.
@@ -346,7 +346,7 @@ fn visualizer_worker_loop(
     let (lock, _) = &*shared;
     let analyzer = SpectrumAnalyzer::new(VIZ_BARS, AUDIO_SAMPLE_RATE, AUDIO_FRAME_SAMPLES);
     let mut smoothed = [0.0f32; VIZ_BARS];
-    let mut agc_peak = 0.08f32;
+    let mut agc_peak = 0.004f32;
 
     loop {
         {
@@ -415,27 +415,32 @@ fn visualizer_worker_loop(
 
             let raw_bands = analyzer.compute(&samples);
             let frame_peak = raw_bands.iter().copied().fold(0.0f32, f32::max);
-            // Gentle automatic gain control so quiet acoustic tracks and loud electronic tracks
-            // both produce tasteful, calm movement without pinning at 100%.
+            // Adaptive AGC calibrated for narrowband Goertzel magnitudes on desktop-volume music,
+            // with a clean silence gate so quiet/silent audio rests flat.
             if frame_peak > agc_peak {
-                agc_peak = agc_peak * 0.78 + frame_peak * 0.22;
+                agc_peak = agc_peak * 0.72 + frame_peak * 0.28;
             } else {
-                agc_peak = (agc_peak * 0.992).max(0.035);
+                agc_peak = (agc_peak * 0.985).max(0.0015);
             }
 
+            let silent = frame_peak < 0.00025;
             for i in 0..VIZ_BARS {
-                let norm = (raw_bands[i] / (agc_peak * 1.15)).clamp(0.0, 1.0);
-                // Soft curve + subtle neighbor blend for a calm, liquid silhouette
-                let shaped = norm.powf(0.80);
+                let target = if silent {
+                    0.0
+                } else {
+                    let ratio = (raw_bands[i] / (agc_peak * 0.95)).clamp(0.0, 1.0);
+                    // Perceptual compression so subtle melodies and bass hits both read clearly
+                    ratio.powf(0.55)
+                };
                 let prev = smoothed[i];
-                let alpha = if shaped > prev { 0.34 } else { 0.16 };
-                smoothed[i] = prev + (shaped - prev) * alpha;
-                if smoothed[i] < 0.012 {
+                let alpha = if target > prev { 0.42 } else { 0.18 };
+                smoothed[i] = prev + (target - prev) * alpha;
+                if smoothed[i] < 0.015 {
                     smoothed[i] = 0.0;
                 }
             }
 
-            // Spatial softening across neighboring bars (0.15 / 0.70 / 0.15)
+            // Gentle spatial blend across neighboring bars (0.12 / 0.76 / 0.12)
             let mut soft = [0.0f32; VIZ_BARS];
             for i in 0..VIZ_BARS {
                 let l = if i > 0 { smoothed[i - 1] } else { smoothed[i] };
@@ -444,7 +449,7 @@ fn visualizer_worker_loop(
                 } else {
                     smoothed[i]
                 };
-                soft[i] = (l * 0.15 + smoothed[i] * 0.70 + r * 0.15).clamp(0.0, 1.0);
+                soft[i] = (l * 0.12 + smoothed[i] * 0.76 + r * 0.12).clamp(0.0, 1.0);
             }
 
             let now = Instant::now();
@@ -454,7 +459,7 @@ fn visualizer_worker_loop(
                     .zip(last_sent.iter())
                     .map(|(a, b)| (a - b).abs())
                     .fold(0.0f32, f32::max);
-                if delta >= 0.025 {
+                if delta >= 0.015 {
                     last_sent = soft;
                     last_emit = now;
                     {
@@ -766,8 +771,8 @@ impl SpectrumAnalyzer {
             let freq = f_min * ratio.powi(i as i32);
             let omega = 2.0 * PI * freq / sample_rate;
             coeffs.push(2.0 * omega.cos());
-            // Gentle tilt so treble isn't drowned out by bass (pink-noise compensation)
-            let tilt = 0.85 + 0.75 * (i as f32 / bars.saturating_sub(1).max(1) as f32);
+            // Pink-spectrum tilt so mids and highs dance evenly alongside bass
+            let tilt = 0.75 + 1.45 * (i as f32 / bars.saturating_sub(1).max(1) as f32);
             band_weights.push(tilt);
         }
 

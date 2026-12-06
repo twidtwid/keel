@@ -641,7 +641,7 @@ fn render_tall_media_screen(
 
     // Subtle low-profile 18-bar spectrum visualizer tucked along the bottom of the right column
     let viz_bars = 18usize;
-    let viz_max_h = 34.0;
+    let viz_max_h = 46.0;
     let viz_min_h = 4.0;
     let viz_bottom = art_y + art_size - 4.0;
     let gap = 8.0;
