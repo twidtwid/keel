@@ -272,7 +272,55 @@ const SUPPORTED_KEYS: &[KeyCode] = &[
 ];
 
 fn parse_key_code(name: &str) -> Option<KeyCode> {
-    match name.trim().to_ascii_lowercase().as_str() {
+    let key = name.trim().to_ascii_lowercase().replace([' ', '_'], "-");
+    match key.as_str() {
+        "a" => Some(KeyCode::KEY_A),
+        "b" => Some(KeyCode::KEY_B),
+        "c" => Some(KeyCode::KEY_C),
+        "d" => Some(KeyCode::KEY_D),
+        "e" => Some(KeyCode::KEY_E),
+        "f" => Some(KeyCode::KEY_F),
+        "g" => Some(KeyCode::KEY_G),
+        "h" => Some(KeyCode::KEY_H),
+        "i" => Some(KeyCode::KEY_I),
+        "j" => Some(KeyCode::KEY_J),
+        "k" => Some(KeyCode::KEY_K),
+        "l" => Some(KeyCode::KEY_L),
+        "m" => Some(KeyCode::KEY_M),
+        "n" => Some(KeyCode::KEY_N),
+        "o" => Some(KeyCode::KEY_O),
+        "p" => Some(KeyCode::KEY_P),
+        "q" => Some(KeyCode::KEY_Q),
+        "r" => Some(KeyCode::KEY_R),
+        "s" => Some(KeyCode::KEY_S),
+        "t" => Some(KeyCode::KEY_T),
+        "u" => Some(KeyCode::KEY_U),
+        "v" => Some(KeyCode::KEY_V),
+        "w" => Some(KeyCode::KEY_W),
+        "x" => Some(KeyCode::KEY_X),
+        "y" => Some(KeyCode::KEY_Y),
+        "z" => Some(KeyCode::KEY_Z),
+        "0" => Some(KeyCode::KEY_0),
+        "1" => Some(KeyCode::KEY_1),
+        "2" => Some(KeyCode::KEY_2),
+        "3" => Some(KeyCode::KEY_3),
+        "4" => Some(KeyCode::KEY_4),
+        "5" => Some(KeyCode::KEY_5),
+        "6" => Some(KeyCode::KEY_6),
+        "7" => Some(KeyCode::KEY_7),
+        "8" => Some(KeyCode::KEY_8),
+        "9" => Some(KeyCode::KEY_9),
+        "minus" | "-" => Some(KeyCode::KEY_MINUS),
+        "equal" | "equals" | "=" => Some(KeyCode::KEY_EQUAL),
+        "left-bracket" | "lbracket" | "[" => Some(KeyCode::KEY_LEFTBRACE),
+        "right-bracket" | "rbracket" | "]" => Some(KeyCode::KEY_RIGHTBRACE),
+        "backslash" | "\\" => Some(KeyCode::KEY_BACKSLASH),
+        "semicolon" | ";" => Some(KeyCode::KEY_SEMICOLON),
+        "apostrophe" | "quote" | "'" => Some(KeyCode::KEY_APOSTROPHE),
+        "grave" | "tilde" | "`" => Some(KeyCode::KEY_GRAVE),
+        "comma" | "," => Some(KeyCode::KEY_COMMA),
+        "period" | "dot" | "." => Some(KeyCode::KEY_DOT),
+        "slash" | "/" => Some(KeyCode::KEY_SLASH),
         "kp0" => Some(KeyCode::KEY_KP0),
         "kp1" => Some(KeyCode::KEY_KP1),
         "kp2" => Some(KeyCode::KEY_KP2),
@@ -291,9 +339,20 @@ fn parse_key_code(name: &str) -> Option<KeyCode> {
         "kpslash" => Some(KeyCode::KEY_KPSLASH),
         "esc" | "escape" => Some(KeyCode::KEY_ESC),
         "enter" | "return" => Some(KeyCode::KEY_ENTER),
-        "space" => Some(KeyCode::KEY_SPACE),
-        "backspace" => Some(KeyCode::KEY_BACKSPACE),
+        "space" | "spacebar" => Some(KeyCode::KEY_SPACE),
+        "backspace" | "bksp" => Some(KeyCode::KEY_BACKSPACE),
         "tab" => Some(KeyCode::KEY_TAB),
+        "caps" | "capslock" | "caps-lock" => Some(KeyCode::KEY_CAPSLOCK),
+        "insert" | "ins" => Some(KeyCode::KEY_INSERT),
+        "delete" | "del" => Some(KeyCode::KEY_DELETE),
+        "home" => Some(KeyCode::KEY_HOME),
+        "end" => Some(KeyCode::KEY_END),
+        "pageup" | "page-up" | "pgup" => Some(KeyCode::KEY_PAGEUP),
+        "pagedown" | "page-down" | "pgdn" => Some(KeyCode::KEY_PAGEDOWN),
+        "print" | "prtscn" | "print-screen" | "sysrq" => Some(KeyCode::KEY_SYSRQ),
+        "scrolllock" | "scroll-lock" | "scrlk" => Some(KeyCode::KEY_SCROLLLOCK),
+        "pause" | "break" => Some(KeyCode::KEY_PAUSE),
+        "menu" | "compose" => Some(KeyCode::KEY_COMPOSE),
         "up" => Some(KeyCode::KEY_UP),
         "down" => Some(KeyCode::KEY_DOWN),
         "left" => Some(KeyCode::KEY_LEFT),
@@ -311,8 +370,19 @@ fn parse_key_code(name: &str) -> Option<KeyCode> {
         "f11" => Some(KeyCode::KEY_F11),
         "f12" => Some(KeyCode::KEY_F12),
         "f13" => Some(KeyCode::KEY_F13),
-        "left-ctrl" | "lctrl" => Some(KeyCode::KEY_LEFTCTRL),
-        "right-ctrl" | "rctrl" => Some(KeyCode::KEY_RIGHTCTRL),
+        "f14" => Some(KeyCode::KEY_F14),
+        "f15" => Some(KeyCode::KEY_F15),
+        "f16" => Some(KeyCode::KEY_F16),
+        "f17" => Some(KeyCode::KEY_F17),
+        "f18" => Some(KeyCode::KEY_F18),
+        "f19" => Some(KeyCode::KEY_F19),
+        "f20" => Some(KeyCode::KEY_F20),
+        "f21" => Some(KeyCode::KEY_F21),
+        "f22" => Some(KeyCode::KEY_F22),
+        "f23" => Some(KeyCode::KEY_F23),
+        "f24" => Some(KeyCode::KEY_F24),
+        "left-ctrl" | "lctrl" | "left-control" => Some(KeyCode::KEY_LEFTCTRL),
+        "right-ctrl" | "rctrl" | "right-control" => Some(KeyCode::KEY_RIGHTCTRL),
         "left-shift" | "lshift" => Some(KeyCode::KEY_LEFTSHIFT),
         "right-shift" | "rshift" => Some(KeyCode::KEY_RIGHTSHIFT),
         "left-alt" | "lalt" | "left-option" => Some(KeyCode::KEY_LEFTALT),
@@ -598,5 +668,16 @@ mod tests {
         // Multi-line surround output (5.1/7.1)
         let surround = "Volume: front-left: 32768 /  50% / -18.06 dB,\n        rear-right: 52428 /  80% / -5.81 dB\n        balance 0.00";
         assert_eq!(parse_pactl_peak_percent(surround), Some(80));
+    }
+
+    #[test]
+    fn parses_general_virtual_key_names() {
+        assert_eq!(parse_key_code("caps_lock"), Some(KeyCode::KEY_CAPSLOCK));
+        assert_eq!(parse_key_code("left-control"), Some(KeyCode::KEY_LEFTCTRL));
+        assert_eq!(parse_key_code("Page Up"), Some(KeyCode::KEY_PAGEUP));
+        assert_eq!(parse_key_code("Delete"), Some(KeyCode::KEY_DELETE));
+        assert_eq!(parse_key_code("a"), Some(KeyCode::KEY_A));
+        assert_eq!(parse_key_code("="), Some(KeyCode::KEY_EQUAL));
+        assert_eq!(parse_key_code("f24"), Some(KeyCode::KEY_F24));
     }
 }

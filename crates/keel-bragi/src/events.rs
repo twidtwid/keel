@@ -126,20 +126,27 @@ impl BragiBitmapTracker {
     }
 
     /// Feed a raw report read from the standard USB HID keyboard endpoint (`MI_00`, `hidraw10`).
-    /// Tracks active modifiers, total held standard keys, and standard key releases.
+    /// Tracks active modifiers, total held standard keys, and standard key releases across
+    /// NKRO (`Report ID 0x01`), 6KRO/BIOS array (`Report ID 0x08`), and Consumer Control (`0x02`).
     pub fn feed_std_hid_report(&mut self, report: &[u8], now: Instant) {
         if report.len() >= 2 && report[0] == 0x01 {
             // Report ID 0x01: 1-byte modifier mask + up to 16-byte NKRO key bitmap.
+            let mut next = [0u8; 17];
             let slice = &report[1..report.len().min(18)];
-            let mut released = 0u32;
-            for (idx, &cur) in slice.iter().enumerate() {
-                let prev = self.prev_std[idx];
-                released += (prev & !cur).count_ones();
-                self.prev_std[idx] = cur;
+            next[..slice.len()].copy_from_slice(slice);
+            self.apply_std_bitmap(&next, now);
+        } else if report.len() >= 3 && report[0] == 0x08 {
+            // Report ID 0x08: 1-byte modifier mask + keycode array (6KRO / BIOS compatibility mode).
+            let mut next = [0u8; 17];
+            next[0] = report[1];
+            for &usage in &report[2..] {
+                if (0x04..=0x73).contains(&usage) {
+                    next[1 + usize::from(usage / 8)] |= 1u8 << (usage % 8);
+                } else if (0x87..=0x8e).contains(&usage) {
+                    next[16] |= 1u8 << (usage - 0x87);
+                }
             }
-            for _ in 0..released {
-                self.record_std_release(now);
-            }
+            self.apply_std_bitmap(&next, now);
         } else if report.len() >= 3 && report[0] == 0x02 {
             // Report ID 0x02: 16-bit Consumer Control usage.
             let cur = [report[1], report[2]];
@@ -147,6 +154,17 @@ impl BragiBitmapTracker {
                 self.record_std_release(now);
             }
             self.prev_consumer = cur;
+        }
+    }
+
+    fn apply_std_bitmap(&mut self, next: &[u8; 17], now: Instant) {
+        let mut released = 0u32;
+        for (prev, &cur) in self.prev_std.iter_mut().zip(next.iter()) {
+            released += (*prev & !cur).count_ones();
+            *prev = cur;
+        }
+        for _ in 0..released {
+            self.record_std_release(now);
         }
     }
 
@@ -179,11 +197,19 @@ impl BragiBitmapTracker {
         kbd + u32::from(self.prev_consumer != [0, 0])
     }
 
-    /// Returns `true` if `MI_00` (`hidraw10`) already has this modifier active
-    /// (meaning Corsair firmware did NOT suppress it).
+    /// Returns `true` if `MI_00` (`hidraw10`) already has this key or modifier active
+    /// (meaning Corsair firmware did NOT suppress it from standard USB HID).
     #[must_use]
     pub fn std_hid_already_has(&self, bragi_index: u8) -> bool {
-        standard_hid_modifier_bit(bragi_index).is_some_and(|bit| (self.prev_std[0] & bit) != 0)
+        if let Some(bit) = standard_hid_modifier_bit(bragi_index) {
+            return (self.prev_std[0] & bit) != 0;
+        }
+        if (0x04..=0x65).contains(&bragi_index) {
+            let byte_idx = 1 + usize::from(bragi_index / 8);
+            let mask = 1u8 << (bragi_index % 8);
+            return (self.prev_std[byte_idx] & mask) != 0;
+        }
+        false
     }
 
     /// Next deadline at which a deferred suppressed-key release should flush, if any.
@@ -747,6 +773,65 @@ mod tests {
         let shift_only = bragi_report(Some(BRAGI_KEY_LEFT_SHIFT));
         assert_eq!(
             tracker.decode_remapped(&shift_only, is_mac_remap, t2),
+            vec![BragiKeyEvent {
+                index: BRAGI_KEY_LEFT_ALT,
+                pressed: false
+            }]
+        );
+    }
+
+    #[test]
+    fn skips_unsuppressed_non_modifier_and_tracks_6kro_report_id_8() {
+        let mut tracker = BragiBitmapTracker::new();
+        let t0 = Instant::now();
+        const CAPS_LOCK: u8 = 0x39;
+
+        // Unsuppressed Caps Lock reported on MI_00 Report ID 0x08 (6KRO array)
+        let mut rep_6kro = [0u8; 15];
+        rep_6kro[0] = 0x08;
+        rep_6kro[2] = CAPS_LOCK;
+        tracker.feed_std_hid_report(&rep_6kro, t0);
+        assert!(tracker.std_hid_already_has(CAPS_LOCK));
+        // Even if caps-lock is in host_key_remaps, MI_00 already sent it -> must NOT double-emit!
+        assert!(
+            tracker
+                .decode_remapped(&bragi_report(Some(CAPS_LOCK)), |i| i == CAPS_LOCK, t0)
+                .is_empty()
+        );
+
+        // Now test suppressed Command + repeated 6KRO Tab taps (Report ID 0x08)
+        tracker.feed_std_hid_report(&[0x08, 0, 0], t0 + Duration::from_millis(10));
+        assert!(!tracker.std_hid_already_has(CAPS_LOCK));
+
+        let t1 = t0 + Duration::from_millis(50);
+        assert_eq!(
+            tracker.decode_remapped(&bragi_report(Some(BRAGI_KEY_LEFT_ALT)), is_mac_remap, t1),
+            vec![BragiKeyEvent {
+                index: BRAGI_KEY_LEFT_ALT,
+                pressed: true
+            }]
+        );
+
+        // Tab (0x2b) down & up over 6KRO Report ID 0x08
+        let t2 = t1 + Duration::from_millis(30);
+        tracker.feed_std_hid_report(&[0x08, 0, 0x2b], t2);
+        assert!(
+            tracker
+                .decode_remapped(&bragi_report(Some(0x2b)), is_mac_remap, t2)
+                .is_empty()
+        );
+        let t3 = t2 + Duration::from_millis(30);
+        tracker.feed_std_hid_report(&[0x08, 0, 0], t3);
+        assert!(
+            tracker
+                .decode_remapped(&bragi_report(None), is_mac_remap, t3)
+                .is_empty()
+        );
+
+        // Command release -> immediately emitted
+        let t4 = t3 + Duration::from_millis(30);
+        assert_eq!(
+            tracker.decode_remapped(&bragi_report(None), is_mac_remap, t4),
             vec![BragiKeyEvent {
                 index: BRAGI_KEY_LEFT_ALT,
                 pressed: false
