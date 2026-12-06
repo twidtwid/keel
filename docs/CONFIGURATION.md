@@ -7,7 +7,7 @@
 ```toml
 [rgb]
 mode = "theme"        # "theme" | "solid" | "onboard"
-style = "palette"     # "palette" | "gradient" | "duotone" | "accent"
+style = "palette"     # "palette" | "gradient" | "duotone" | "accent" | "focus" | "aurora"
 color = "#7aa2f7"     # used when mode = "solid" (#rrggbb or color name)
 brightness = 85       # 0..=100
 dial_rings = true     # drive HID LampArray dial rings (takes effect on daemon start)
@@ -33,6 +33,28 @@ Keep key assignments at **factory defaults** in Corsair Web Hub. While Corsair B
 # Optional override; defaults to $XDG_STATE_HOME/omarchy/current/theme/colors.toml
 # or ~/.local/state/omarchy/current/theme/colors.toml
 theme_file = "~/.local/state/omarchy/current/theme/colors.toml"
+```
+
+## `[i18n]`
+
+Follows Omarchy's live `~/.config/omarchy/language` (or `$OMARCHY_LANGUAGE_FILE`) via `inotify`, re-rendering every key, dial hint, and OLED screen immediately on change (with lazy Noto Sans CJK JP fallback for Japanese).
+
+```toml
+[i18n]
+locale = "auto"       # "auto" | "en" | "fr" | "de" | "ja"
+```
+
+## `[notifications]`
+
+Watches Omarchy's `~/.local/state/omarchy/notifications/live.json` and `quiet.json` via `inotify` (zero polling): critical/crash alerts fire a theme-red heartbeat RGB pulse + OLED toast; sticky/attention alerts (like AI agent completion or reminders) fire a theme-yellow sweep pulse + OLED toast while respecting Do Not Disturb.
+
+```toml
+[notifications]
+enabled = true
+rgb_pulses = true
+oled_toasts = true
+respect_dnd = true
+# state_dir = "~/.local/state/omarchy/notifications"
 ```
 
 ## `[agents]`
@@ -62,7 +84,8 @@ brightness = 80       # 0..=100 (hot-reloaded)
 [[decks.galleon-100-sd.pages]]
 name = "Work"
 color = "#7aa2f7"     # optional page accent override (#rrggbb or theme color name)
-screen = "default"    # optional per-page screen layout: "default" | "agents" | "media" (omitting inherits page 1's `screen`)
+screen = "default"    # optional per-page screen layout: "default" | "agents" | "media" | "system" (omitting inherits page 1)
+# Optional per-page `dials` array (omitting inherits `[decks.<slug>].dials`)
 
   [[decks.galleon-100-sd.pages.keys]]
   key = 0             # 0-based index (left-to-right, top-to-bottom)
@@ -100,8 +123,13 @@ press = { type = "rgb", command = "pulse", color = "green" }
 | `agent-refresh` | optional `agent` | Run `omarchy-agent-usage-update --limits-only` (optionally scoped to one agent) |
 | `agent-panel` | — | Toggle Omarchy's native Agents bar panel (`omarchy-shell shell toggle omarchy.agents`) |
 | `agent-launch` | `agent` (`"claude"`, `"codex"`, `"agy"`) | Launch the coding agent via `omarchy-agent --agent <agent>` |
+| `rgb-style` | `target` (`"next"`, `"prev"`, or style name) | Cycle or set the active keyboard RGB theme style |
+| `agent-bucket-step` | — | Step all `agent-usage` keys on the active page to the next/previous quota bucket (great on Stream Deck+ dials) |
+| `focus-timer` | `command` (`"toggle"`, `"start"`, `"pause"`, `"reset"`, `"step"`), optional `minutes` | Control the built-in Pomodoro/Focus timer (pulses green + OLED toast on completion) |
+| `omarchy-toggle` | `target` (`"nightlight"`, `"dnd"`, `"idle"`) | Toggle Omarchy Night Light, Do Not Disturb, or idle/screensaver |
+| `signal` | `kind` (`"error"`, `"attention"`, `"warn"`, `"success"`, `"info"`), optional `title`, `body` | Emit a semantic theme-colored RGB pulse + OLED toast |
 
 ## Hot-reload vs restart
 
-- **Hot-reloaded immediately:** `rgb.mode`, `rgb.style`, `rgb.color`, `rgb.brightness`, `omarchy.theme_file`, `agents.*`, `decks.<slug>.brightness`, `decks.<slug>.pages` (including `screen`), `decks.<slug>.dials`, and live Omarchy theme & agent usage changes.
+- **Hot-reloaded immediately:** `rgb.*` (except `dial_rings`), `omarchy.theme_file`, `i18n.locale`, `notifications.*`, `agents.*`, `decks.<slug>.brightness`, `decks.<slug>.pages` (including `screen` and per-page `dials`), `decks.<slug>.dials`, live Omarchy theme (with radial celebration wave), language, notification, and agent usage changes.
 - **Requires `systemctl --user restart keel.service`:** `rgb.dial_rings` and `decks.<slug>.enabled` (hardware discovery runs at startup).

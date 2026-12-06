@@ -22,6 +22,56 @@ pub enum ThemeStyle {
     Gradient,
     Duotone,
     Accent,
+    Focus,
+    Aurora,
+}
+
+impl ThemeStyle {
+    pub const ALL: [Self; 6] = [
+        Self::Palette,
+        Self::Gradient,
+        Self::Duotone,
+        Self::Accent,
+        Self::Focus,
+        Self::Aurora,
+    ];
+
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Palette => "palette",
+            Self::Gradient => "gradient",
+            Self::Duotone => "duotone",
+            Self::Accent => "accent",
+            Self::Focus => "focus",
+            Self::Aurora => "aurora",
+        }
+    }
+
+    #[must_use]
+    pub fn next(self) -> Self {
+        let idx = Self::ALL.iter().position(|&s| s == self).unwrap_or(0);
+        Self::ALL[(idx + 1) % Self::ALL.len()]
+    }
+
+    #[must_use]
+    pub fn prev(self) -> Self {
+        let idx = Self::ALL.iter().position(|&s| s == self).unwrap_or(0);
+        Self::ALL[(idx + Self::ALL.len() - 1) % Self::ALL.len()]
+    }
+
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "palette" => Some(Self::Palette),
+            "gradient" => Some(Self::Gradient),
+            "duotone" => Some(Self::Duotone),
+            "accent" => Some(Self::Accent),
+            "focus" => Some(Self::Focus),
+            "aurora" => Some(Self::Aurora),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -78,6 +128,47 @@ impl Default for AgentsConfig {
     }
 }
 
+/// Internationalization settings (`[i18n]`).
+/// When `locale = "auto"` (default), follows Omarchy's `~/.config/omarchy/language` live via `inotify`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct I18nConfig {
+    /// `"auto"` (follow Omarchy), or explicit `"en"`, `"fr"`, `"de"`, `"ja"`.
+    pub locale: String,
+}
+
+impl Default for I18nConfig {
+    fn default() -> Self {
+        Self {
+            locale: "auto".to_string(),
+        }
+    }
+}
+
+/// Reactive Omarchy desktop notification bridge (`[notifications]`).
+/// Watches `~/.local/state/omarchy/notifications/live.json` & `quiet.json` via `inotify`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NotificationsConfig {
+    pub enabled: bool,
+    pub rgb_pulses: bool,
+    pub oled_toasts: bool,
+    pub respect_dnd: bool,
+    pub state_dir: Option<PathBuf>,
+}
+
+impl Default for NotificationsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            rgb_pulses: true,
+            oled_toasts: true,
+            respect_dnd: true,
+            state_dir: None,
+        }
+    }
+}
+
 /// Display layout for a Stream Deck page on devices with an LCD screen (e.g. Galleon 100 SD OLED
 /// or Stream Deck+ touch strip). When a page omits `screen`, it inherits page 1's screen layout
 /// (defaulting to `Default`).
@@ -88,6 +179,7 @@ pub enum ScreenLayout {
     Default,
     Agents,
     Media,
+    System,
 }
 
 /// Action executed when a Stream Deck key is pressed or a dial is turned/pressed.
@@ -148,6 +240,40 @@ pub enum ActionConfig {
     AgentLaunch {
         agent: String,
     },
+    /// Cycle or set the active keyboard RGB theme style (`"next"`, `"prev"`, or style name).
+    RgbStyle {
+        #[serde(default = "default_next")]
+        target: String,
+    },
+    /// Step all `AgentUsage` tiles on the active page to the next/previous quota bucket (for dials).
+    AgentBucketStep,
+    /// Control the built-in Focus Timer (`"toggle"`, `"reset"`, or `"step"` from a dial).
+    FocusTimer {
+        #[serde(default = "default_toggle")]
+        command: String,
+        #[serde(default)]
+        minutes: Option<u16>,
+    },
+    /// Toggle a native Omarchy desktop feature (`"nightlight"`, `"dnd"`, `"idle"`).
+    OmarchyToggle {
+        target: String,
+    },
+    /// Emit a semantic RGB + OLED signal (`"error"`, `"attention"`, `"warn"`, `"success"`, `"info"`).
+    Signal {
+        kind: String,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        body: Option<String>,
+    },
+}
+
+fn default_next() -> String {
+    "next".to_string()
+}
+
+fn default_toggle() -> String {
+    "toggle".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -175,6 +301,10 @@ pub struct PageConfig {
     /// (falling back to `ScreenLayout::Default`).
     #[serde(default)]
     pub screen: Option<ScreenLayout>,
+    /// Optional per-page dial bindings (e.g. Track/Source on Media, Focus on System).
+    /// When omitted, inherits the deck's top-level `dials`.
+    #[serde(default)]
+    pub dials: Option<Vec<DialConfig>>,
     #[serde(default)]
     pub keys: Vec<KeyConfig>,
 }
@@ -222,6 +352,17 @@ impl DeckConfig {
             .or_else(|| self.pages.first().and_then(|p| p.screen))
             .unwrap_or_default()
     }
+
+    /// Resolve active dial bindings for `page_idx`: uses per-page `dials` when present,
+    /// otherwise falls back to the deck-wide `dials`.
+    #[must_use]
+    pub fn effective_dials(&self, page_idx: usize) -> &[DialConfig] {
+        self.pages
+            .get(page_idx)
+            .and_then(|p| p.dials.as_deref())
+            .filter(|d| !d.is_empty())
+            .unwrap_or(&self.dials)
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -229,6 +370,8 @@ impl DeckConfig {
 pub struct Config {
     pub rgb: RgbConfig,
     pub omarchy: OmarchyConfig,
+    pub i18n: I18nConfig,
+    pub notifications: NotificationsConfig,
     pub agents: AgentsConfig,
     pub decks: BTreeMap<String, DeckConfig>,
 }
@@ -292,7 +435,37 @@ impl Config {
                 self.agents.low_threshold
             );
         }
+        let loc = self.i18n.locale.trim();
+        if !loc.is_empty()
+            && !loc.eq_ignore_ascii_case("auto")
+            && crate::Locale::parse(loc).is_none()
+        {
+            bail!(
+                "invalid i18n.locale '{}' (expected auto, en, fr, de, or ja)",
+                self.i18n.locale
+            );
+        }
         Ok(())
+    }
+
+    #[must_use]
+    pub fn resolved_locale(&self) -> crate::Locale {
+        let lang_file = crate::Locale::omarchy_language_file();
+        crate::Locale::resolve(Some(&self.i18n.locale), &lang_file)
+    }
+
+    #[must_use]
+    pub fn notifications_state_dir(&self) -> PathBuf {
+        if let Some(dir) = &self.notifications.state_dir {
+            return expand_tilde(dir);
+        }
+        if let Ok(state) = std::env::var("XDG_STATE_HOME")
+            && !state.is_empty()
+        {
+            return PathBuf::from(state).join("omarchy/notifications");
+        }
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+        PathBuf::from(home).join(".local/state/omarchy/notifications")
     }
 
     #[must_use]
@@ -357,6 +530,7 @@ fn builtin_deck_config(slug: &str) -> DeckConfig {
                     name: "Media".to_string(),
                     color: None,
                     screen: Some(ScreenLayout::Media),
+                    dials: None,
                     keys: vec![
                         k(
                             0,
@@ -440,6 +614,7 @@ fn builtin_deck_config(slug: &str) -> DeckConfig {
                     name: "Agents".to_string(),
                     color: Some("#7dcfff".into()),
                     screen: Some(ScreenLayout::Agents),
+                    dials: None,
                     // Column-per-agent layout on the 3x4 grid:
                     //   Col 0 (Claude): Usage, Context, Fast, Open
                     //   Col 1 (Codex):  Usage, Context, Fast, Open
@@ -539,60 +714,48 @@ fn builtin_deck_config(slug: &str) -> DeckConfig {
                     ],
                 },
                 PageConfig {
-                    name: "Apps".to_string(),
+                    name: "System".to_string(),
                     color: Some("#449dab".into()),
-                    screen: Some(ScreenLayout::Default),
+                    screen: Some(ScreenLayout::System),
+                    dials: None,
                     keys: vec![
+                        // Row 0: Focus & Omarchy desktop toggles
                         k(
                             0,
-                            "Browser",
-                            None,
-                            ActionConfig::Exec {
-                                command: "omarchy-launch-browser".into(),
+                            "Focus",
+                            Some("Timer"),
+                            ActionConfig::FocusTimer {
+                                command: "toggle".into(),
+                                minutes: None,
                             },
                         ),
                         k(
                             1,
-                            "Term",
-                            None,
-                            ActionConfig::Exec {
-                                command: "omarchy-launch-terminal".into(),
+                            "Night",
+                            Some("Sync"),
+                            ActionConfig::OmarchyToggle {
+                                target: "nightlight".into(),
                             },
                         ),
                         k(
                             2,
-                            "Files",
+                            "DND",
                             None,
-                            ActionConfig::Exec {
-                                command: "omarchy-launch-files".into(),
+                            ActionConfig::OmarchyToggle {
+                                target: "dnd".into(),
                             },
                         ),
+                        // Row 1: Quick Omarchy workflows
                         k(
                             3,
-                            "Snap",
-                            Some("Shot"),
+                            "Remind",
+                            None,
                             ActionConfig::Exec {
-                                command: "omarchy-capture-screenshot".into(),
+                                command: "omarchy-reminder -i".into(),
                             },
                         ),
                         k(
                             4,
-                            "Calc",
-                            None,
-                            ActionConfig::Exec {
-                                command: "uwsm-app -- omacalc".into(),
-                            },
-                        ),
-                        k(
-                            5,
-                            "Top",
-                            Some("btop"),
-                            ActionConfig::Exec {
-                                command: "omarchy-launch-tui btop".into(),
-                            },
-                        ),
-                        k(
-                            6,
                             "Theme",
                             Some("Menu"),
                             ActionConfig::Exec {
@@ -600,45 +763,61 @@ fn builtin_deck_config(slug: &str) -> DeckConfig {
                             },
                         ),
                         k(
+                            5,
+                            "Style",
+                            Some("RGB"),
+                            ActionConfig::RgbStyle {
+                                target: "next".into(),
+                            },
+                        ),
+                        // Row 2: Daily launchers
+                        k(
+                            6,
+                            "Browser",
+                            None,
+                            ActionConfig::Exec {
+                                command: "omarchy-launch-browser".into(),
+                            },
+                        ),
+                        k(
                             7,
-                            "RGB",
-                            Some("Theme"),
-                            ActionConfig::Rgb {
-                                command: "theme".into(),
-                                color: None,
+                            "Term",
+                            None,
+                            ActionConfig::Exec {
+                                command: "omarchy-launch-terminal".into(),
                             },
                         ),
                         k(
                             8,
-                            "RGB",
-                            Some("HW"),
-                            ActionConfig::Rgb {
-                                command: "onboard".into(),
-                                color: None,
+                            "Files",
+                            None,
+                            ActionConfig::Exec {
+                                command: "omarchy-launch-files".into(),
                             },
                         ),
+                        // Row 3: Capture, window, lock
                         k(
                             9,
-                            "WS Prev",
-                            None,
-                            ActionConfig::Hyprland {
-                                dispatch: "workspace e-1".into(),
+                            "Snap",
+                            Some("Shot"),
+                            ActionConfig::Exec {
+                                command: "omarchy-capture-screenshot".into(),
                             },
                         ),
                         k(
                             10,
-                            "WS Next",
-                            None,
-                            ActionConfig::Hyprland {
-                                dispatch: "workspace e+1".into(),
-                            },
-                        ),
-                        k(
-                            11,
                             "Float",
                             None,
                             ActionConfig::Hyprland {
                                 dispatch: "togglefloating".into(),
+                            },
+                        ),
+                        k(
+                            11,
+                            "Lock",
+                            None,
+                            ActionConfig::Exec {
+                                command: "omarchy-system-lock".into(),
                             },
                         ),
                     ],
@@ -647,6 +826,7 @@ fn builtin_deck_config(slug: &str) -> DeckConfig {
                     name: "Numpad".to_string(),
                     color: Some("#9ece6a".into()),
                     screen: Some(ScreenLayout::Default),
+                    dials: None,
                     keys: vec![
                         k(0, "7", None, ActionConfig::Key { key: "kp7".into() }),
                         k(1, "8", None, ActionConfig::Key { key: "kp8".into() }),
@@ -705,6 +885,7 @@ fn builtin_deck_config(slug: &str) -> DeckConfig {
                     name: "Omarchy".to_string(),
                     color: None,
                     screen: None,
+                    dials: None,
                     keys: vec![
                         k(
                             0,
@@ -779,6 +960,38 @@ fn builtin_deck_config(slug: &str) -> DeckConfig {
                     // Keep the default 4-dial touch strip on Stream Deck+ so the 4 physical dials
                     // stay cleanly labeled instead of duplicating the 8 agent keys below.
                     screen: None,
+                    dials: Some(vec![
+                        DialConfig {
+                            dial: 0,
+                            title: "Page".to_string(),
+                            turn: Some(ActionConfig::Page {
+                                target: "step".into(),
+                            }),
+                            press: Some(ActionConfig::Page {
+                                target: "next".into(),
+                            }),
+                        },
+                        DialConfig {
+                            dial: 1,
+                            title: "Volume".to_string(),
+                            turn: Some(ActionConfig::Volume { step: 2 }),
+                            press: Some(ActionConfig::Mute),
+                        },
+                        DialConfig {
+                            dial: 2,
+                            title: "View".to_string(),
+                            turn: Some(ActionConfig::AgentBucketStep),
+                            press: Some(ActionConfig::AgentRefresh { agent: None }),
+                        },
+                        DialConfig {
+                            dial: 3,
+                            title: "RGB".to_string(),
+                            turn: Some(ActionConfig::RgbBrightness { step: 5 }),
+                            press: Some(ActionConfig::RgbStyle {
+                                target: "next".into(),
+                            }),
+                        },
+                    ]),
                     keys: vec![
                         k(
                             0,
@@ -838,9 +1051,149 @@ fn builtin_deck_config(slug: &str) -> DeckConfig {
                     ],
                 },
                 PageConfig {
-                    name: "Apps".to_string(),
+                    name: "Media".to_string(),
+                    color: Some("#ad8ee6".into()),
+                    screen: Some(ScreenLayout::Default),
+                    dials: Some(vec![
+                        DialConfig {
+                            dial: 0,
+                            title: "Page".to_string(),
+                            turn: Some(ActionConfig::Page {
+                                target: "step".into(),
+                            }),
+                            press: Some(ActionConfig::Page {
+                                target: "next".into(),
+                            }),
+                        },
+                        DialConfig {
+                            dial: 1,
+                            title: "Volume".to_string(),
+                            turn: Some(ActionConfig::Volume { step: 2 }),
+                            press: Some(ActionConfig::Mute),
+                        },
+                        DialConfig {
+                            dial: 2,
+                            title: "Track".to_string(),
+                            turn: Some(ActionConfig::Media {
+                                command: "step".into(),
+                            }),
+                            press: Some(ActionConfig::Media {
+                                command: "play-pause".into(),
+                            }),
+                        },
+                        DialConfig {
+                            dial: 3,
+                            title: "Source".to_string(),
+                            turn: Some(ActionConfig::Media {
+                                command: "source-step".into(),
+                            }),
+                            press: Some(ActionConfig::Exec {
+                                command: "omarchy-audio-output-switch".into(),
+                            }),
+                        },
+                    ]),
+                    keys: vec![
+                        k(
+                            0,
+                            "Prev",
+                            None,
+                            ActionConfig::Media {
+                                command: "previous".into(),
+                            },
+                        ),
+                        k(
+                            1,
+                            "Play",
+                            Some("Pause"),
+                            ActionConfig::Media {
+                                command: "play-pause".into(),
+                            },
+                        ),
+                        k(
+                            2,
+                            "Next",
+                            None,
+                            ActionConfig::Media {
+                                command: "next".into(),
+                            },
+                        ),
+                        k(3, "Mute", None, ActionConfig::Mute),
+                        k(
+                            4,
+                            "Source",
+                            Some("Media"),
+                            ActionConfig::Media {
+                                command: "source-switch".into(),
+                            },
+                        ),
+                        k(
+                            5,
+                            "Audio",
+                            Some("Out"),
+                            ActionConfig::Exec {
+                                command: "omarchy-audio-output-switch".into(),
+                            },
+                        ),
+                        k(
+                            6,
+                            "Night",
+                            None,
+                            ActionConfig::OmarchyToggle {
+                                target: "nightlight".into(),
+                            },
+                        ),
+                        k(
+                            7,
+                            "DND",
+                            None,
+                            ActionConfig::OmarchyToggle {
+                                target: "dnd".into(),
+                            },
+                        ),
+                    ],
+                },
+                PageConfig {
+                    name: "System".to_string(),
                     color: Some("#449dab".into()),
                     screen: Some(ScreenLayout::Default),
+                    dials: Some(vec![
+                        DialConfig {
+                            dial: 0,
+                            title: "Page".to_string(),
+                            turn: Some(ActionConfig::Page {
+                                target: "step".into(),
+                            }),
+                            press: Some(ActionConfig::Page {
+                                target: "next".into(),
+                            }),
+                        },
+                        DialConfig {
+                            dial: 1,
+                            title: "Volume".to_string(),
+                            turn: Some(ActionConfig::Volume { step: 2 }),
+                            press: Some(ActionConfig::Mute),
+                        },
+                        DialConfig {
+                            dial: 2,
+                            title: "Focus".to_string(),
+                            turn: Some(ActionConfig::FocusTimer {
+                                command: "step".into(),
+                                minutes: Some(5),
+                            }),
+                            press: Some(ActionConfig::FocusTimer {
+                                command: "toggle".into(),
+                                minutes: None,
+                            }),
+                        },
+                        DialConfig {
+                            dial: 3,
+                            title: "RGB".to_string(),
+                            turn: Some(ActionConfig::RgbBrightness { step: 5 }),
+                            press: Some(ActionConfig::RgbStyle {
+                                target: "next".into(),
+                            }),
+                        },
+                    ]),
                     keys: vec![
                         k(
                             0,
@@ -876,36 +1229,34 @@ fn builtin_deck_config(slug: &str) -> DeckConfig {
                         ),
                         k(
                             4,
-                            "Theme",
-                            Some("Sync"),
-                            ActionConfig::Rgb {
-                                command: "theme".into(),
-                                color: None,
+                            "Night",
+                            None,
+                            ActionConfig::OmarchyToggle {
+                                target: "nightlight".into(),
                             },
                         ),
                         k(
                             5,
-                            "RGB",
-                            Some("HW"),
-                            ActionConfig::Rgb {
-                                command: "onboard".into(),
-                                color: None,
+                            "DND",
+                            None,
+                            ActionConfig::OmarchyToggle {
+                                target: "dnd".into(),
                             },
                         ),
                         k(
                             6,
-                            "Float",
+                            "Remind",
                             None,
-                            ActionConfig::Hyprland {
-                                dispatch: "togglefloating".into(),
+                            ActionConfig::Exec {
+                                command: "omarchy-reminder -i".into(),
                             },
                         ),
                         k(
                             7,
-                            "Full",
+                            "Lock",
                             None,
-                            ActionConfig::Hyprland {
-                                dispatch: "fullscreen 0".into(),
+                            ActionConfig::Exec {
+                                command: "omarchy-system-lock".into(),
                             },
                         ),
                     ],
@@ -940,9 +1291,8 @@ fn builtin_deck_config(slug: &str) -> DeckConfig {
                     dial: 3,
                     title: "RGB".to_string(),
                     turn: Some(ActionConfig::RgbBrightness { step: 5 }),
-                    press: Some(ActionConfig::Rgb {
-                        command: "pulse".into(),
-                        color: Some("accent".into()),
+                    press: Some(ActionConfig::RgbStyle {
+                        target: "next".into(),
                     }),
                 },
             ],
@@ -956,6 +1306,7 @@ fn builtin_deck_config(slug: &str) -> DeckConfig {
                     name: "Quick".to_string(),
                     color: None,
                     screen: None,
+                    dials: None,
                     keys: vec![
                         k(
                             0,
@@ -1005,6 +1356,7 @@ fn builtin_deck_config(slug: &str) -> DeckConfig {
                     name: "Agents".to_string(),
                     color: Some("#7dcfff".into()),
                     screen: None,
+                    dials: None,
                     keys: vec![
                         k(
                             0,
@@ -1060,6 +1412,7 @@ fn builtin_deck_config(slug: &str) -> DeckConfig {
                     name: "Spaces".to_string(),
                     color: Some("#449dab".into()),
                     screen: None,
+                    dials: None,
                     keys: vec![
                         k(
                             0,
@@ -1153,18 +1506,21 @@ mod tests {
                     name: "Home".into(),
                     color: None,
                     screen: Some(ScreenLayout::Agents),
+                    dials: None,
                     keys: Vec::new(),
                 },
                 PageConfig {
                     name: "Tools".into(),
                     color: None,
                     screen: None,
+                    dials: None,
                     keys: Vec::new(),
                 },
                 PageConfig {
                     name: "Clock".into(),
                     color: None,
                     screen: Some(ScreenLayout::Default),
+                    dials: None,
                     keys: Vec::new(),
                 },
             ],
@@ -1199,7 +1555,10 @@ title = "Custom"
         assert_eq!(merged.brightness, 60);
         assert_eq!(merged.dials.len(), 1);
         assert_eq!(merged.dials[0].title, "Custom");
-        assert_eq!(merged.pages.len(), 3);
+        assert_eq!(merged.pages.len(), 4);
+        assert_eq!(merged.effective_dials(0)[0].title, "Custom");
+        // Page 1 (Agents) ships its own per-page dial set including View & RGB
+        assert_eq!(merged.effective_dials(1)[2].title, "View");
 
         let expanded = expand_tilde(Path::new("~/icons/test.svg"));
         assert!(!expanded.to_string_lossy().starts_with("~/"));

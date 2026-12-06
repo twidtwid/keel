@@ -14,16 +14,16 @@ Single stripped binary (~2.5 MB), zero C/Qt/libusb runtime dependencies, ~0% idl
 
 ## Features
 
-- **Omarchy live theme sync:** Watches `~/.local/state/omarchy/current/theme/colors.toml` via `inotify` (handling Omarchy's atomic theme swaps across both dark and light themes) and re-renders keyboard lighting, dial rings, and every connected Stream Deck immediately.
-- **Perceptual LED calibration & multi-zone styles:** Applies sRGB-to-LED gamma calibration so themes like Tokyo Night, Catppuccin, Gruvbox, Rose Pine, and Matte Black stay rich and saturated on physical LEDs instead of washing out to pastels. Supports `theme` (styles: `palette`, `gradient`, `duotone`, `accent`), `solid`, and `onboard` modes.
-- **Spatial RGB overlays & signals:** Layered compositor with 30 fps 2D radial `ripple`, `sweep`, `heartbeat`, and `breathe` pulses (`keel rgb pulse`) that roll across the keyboard and onto HID LampArray dial rings, plus per-key highlights (`keel rgb key`).
-- **Omarchy-native Stream Deck actions:** Built-in pages and dials wired straight into Omarchy's native stack:
-  - Per-monitor Hyprland Lua workspaces (`o.workspaces.focus(N)`, `hl.dsp.*`)
+- **Omarchy live theme & language sync:** Watches `~/.local/state/omarchy/current/theme/colors.toml` (with a 1.15 s radial celebration wave on theme change, plus sibling `keyboard.rgb` support) and `~/.config/omarchy/language` (`en`, `fr`, `de`, `ja` with lazy Noto Sans CJK JP fallback) via `inotify`.
+- **Perceptual LED calibration & 6 theme-native styles:** Applies sRGB-to-LED gamma calibration across `palette`, `gradient`, `duotone`, `accent`, `focus` (quiet coding layout), and `aurora` (meditative spatial theme drift), plus `solid` and `onboard` modes and live dial-ring status accents (mute / focus timer).
+- **Reactive Omarchy notifications & semantic signals:** Watches `~/.local/state/omarchy/notifications/{live.json,quiet.json}` via `inotify` (red heartbeat pulse on crashes/critical errors, yellow sweep on sticky agent/reminder alerts while respecting DND) and exposes `keel signal <error|attention|warn|success|info>` for hooks and agents.
+- **Omarchy-native Stream Deck actions & per-page dials:** Built-in pages and per-page Stream Deck+ dial bindings wired straight into Omarchy's native stack:
+  - Per-monitor Hyprland Lua workspaces (`o.workspaces.focus(N)`, `hl.dsp.*`) and live **System & Focus HUD** (`screen = "system"` — workspaces, CPU, RAM, built-in Focus Timer, Night Light, DND, RGB style)
   - Native media controls + OSD via `omarchy-shell -q media ...` (no `playerctl` required), plus a live **Now Playing** Galleon OLED layout (`screen = "media"`) showing album art, track/artist/album, and a subtle 18-bar PipeWire audio visualizer (falls back cleanly to the clock when idle)
   - Physical-sink volume/mute + OSD via `omarchy-audio-output-volume`
-  - Default launchers (`omarchy-launch-browser`, `omarchy-launch-terminal`, `omarchy-launch-files`, `omarchy-launch-tui`, `omarchy-capture-screenshot`, `omarchy-menu toggle theme`)
-  - Live **AI Agents** page (`Claude`, `Codex`, `Gemini / Agy`) reading Omarchy's `~/.local/state/omarchy/agents/usage/*.json` via `inotify` (zero redundant API polling): remaining session/weekly gauges (tap to cycle), context remaining, atomic Claude/Codex Fast Mode toggles, refresh/panel/launch keys, per-page OLED & touch-strip dashboards (`screen = "agents"`), and low-quota RGB pulse alerts
-- **Pure-Rust Stream Deck rendering:** Anti-aliased vector graphics (`tiny-skia`, `fontdue`, `resvg`) with JPEG (Gen2) and rotated 24-bit BMP (Mini Gen1) encoders, plus offline PNG preview (`keel preview`).
+  - Default launchers (`omarchy-launch-browser`, `omarchy-launch-terminal`, `omarchy-launch-files`, `omarchy-launch-tui`, `omarchy-capture-screenshot`, `omarchy-menu toggle theme`, `omarchy-reminder`, `omarchy-system-lock`)
+  - Live **AI Agents** page (`Claude`, `Codex`, `Gemini / Agy`) reading Omarchy's `~/.local/state/omarchy/agents/usage/*.json` via `inotify` (zero redundant API polling): remaining session/weekly gauges (tap or turn dial to cycle), context remaining, atomic Claude/Codex Fast Mode toggles, refresh/panel/launch keys, per-page OLED dashboard (`screen = "agents"`), and low-quota RGB pulse alerts
+- **Functional pure-Rust rendering (icons always paired with text):** Crisp architectural vector tiles (`tiny-skia`, `fontdue` + lazy CJK, `resvg`), built-in monochrome action glyphs always paired with localized labels, JPEG (Gen2) & rotated BMP (Mini Gen1) encoders, and offline PNG preview (`keel preview --locale ... --theme ...`).
 - **Safe by construction:** Strictly volatile RGB live frames—no flash-write or onboard-profile-save opcodes exist in the codebase, and `keel` never grabs or intercepts keyboard input. Restores hardware lighting automatically on exit, `SIGINT`/`SIGTERM`, or if Corsair Web Hub opens the device (60s polite yield).
 - **Script & agent friendly:** Single binary CLI over `$XDG_RUNTIME_DIR/keel.sock` with `--json` output on every command.
 
@@ -115,7 +115,7 @@ Validate your config offline anytime:
 keel check
 ```
 
-See [docs/CONFIGURATION.md](docs/CONFIGURATION.md) for custom Stream Deck pages, per-page `screen` layouts, dials, icons, `[agents]` settings, and all 17 action types.
+See [docs/CONFIGURATION.md](docs/CONFIGURATION.md) for custom Stream Deck pages, per-page `screen` & `dials`, `[i18n]`, `[notifications]`, `[agents]`, icons, and all 22 action types.
 
 ## CLI reference
 
@@ -125,7 +125,13 @@ All client commands accept `[--socket PATH]` (defaults to `$XDG_RUNTIME_DIR/keel
 keel daemon [--config PATH] [--socket PATH] [--exclude SLUG]...
 keel status [--json]
 keel check [--config PATH] [--json]
-keel rgb set theme [--style palette|gradient|duotone|accent] [--brightness 0..100]
+keel signal <error|attention|warn|success|info> [TITLE] [BODY] [--duration 4] [--no-rgb] [--no-toast] [--json]
+keel agents [--json]
+keel media [--json]
+keel timer <start|pause|toggle|reset|status> [--minutes 25] [--json]
+keel locale [auto|en|fr|de|ja] [--json]
+keel rgb set theme [--style palette|gradient|duotone|accent|focus|aurora] [--brightness 0..100]
+keel rgb style <next|prev|palette|gradient|duotone|accent|focus|aurora> [--json]
 keel rgb set onboard
 keel rgb set '#7aa2f7'
 keel rgb brightness <up|down|+N|-N|0..100> [STEP] [--json]
@@ -134,7 +140,7 @@ keel rgb key F13,Esc orange [--effect steady|pulse] [--duration 10]
 keel rgb clear
 keel page <NAME|next|prev> [--device SLUG]
 keel screen notify "Build" "Tests passed" [--duration 4] [--device SLUG]
-keel preview --device galleon-100-sd [--page Media] [--config PATH] --out preview.png
+keel preview --device galleon-100-sd [--page System] [--locale en|fr|de|ja] [--theme PATH] --out preview.png
 keel reload
 ```
 

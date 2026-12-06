@@ -1,7 +1,8 @@
 use crate::draw::{
     ThemeSurface, contrast_on, draw_svg_box, fill_rounded, rgb_to_color, stroke_rounded,
 };
-use crate::font::{FontSet, draw_centered_text, draw_text, measure_text};
+use crate::font::{FontFace, FontSet, draw_centered_text, draw_text, measure_text};
+use crate::glyphs::{TileGlyph, draw_tile_glyph};
 use keel_core::{OmarchyTheme, Rgb, ThemeMode, threshold_color};
 use std::path::Path;
 use tiny_skia::Pixmap;
@@ -31,6 +32,7 @@ pub struct KeyTileModel<'a> {
     pub label: &'a str,
     pub sublabel: Option<&'a str>,
     pub icon_svg: Option<&'a Path>,
+    pub glyph: Option<TileGlyph>,
     pub accent_override: Option<Rgb>,
     pub pressed: bool,
     pub active: bool,
@@ -109,13 +111,15 @@ pub fn render_key_tile(
 
     pixmap.fill(rgb_to_color(surface.bg));
 
-    // Rounded card inset
+    // Crisp architectural Omarchy card inset (functional flat borders, no glassy blur)
     let pad = (sf * 0.055).max(3.0);
-    let radius = (sf * 0.14).max(6.0);
+    let radius = (sf * 0.085).max(4.0);
     let card_w = sf - pad * 2.0;
     fill_rounded(&mut pixmap, pad, pad, card_w, card_w, radius, card_bg);
     let border_color = if model.pressed || model.active {
         accent
+    } else if theme.mode == ThemeMode::Light {
+        theme.muted.lerp(surface.fg, 0.25)
     } else {
         theme.muted.lerp(accent, 0.30)
     };
@@ -124,14 +128,14 @@ pub fn render_key_tile(
         (pad, pad, card_w, card_w),
         radius,
         border_color,
-        (sf * 0.018).max(1.5),
+        (sf * 0.016).max(1.25),
     );
 
-    // Accent bar along the top edge of the card
-    let bar_w = sf * 0.36;
-    let bar_h = (sf * 0.032).max(2.5);
+    // Accent rule along the top edge of the card
+    let bar_w = sf * 0.34;
+    let bar_h = (sf * 0.026).max(2.0);
     let bar_x = (sf - bar_w) * 0.5;
-    let bar_y = pad + (sf * 0.065);
+    let bar_y = pad + (sf * 0.055);
     fill_rounded(
         &mut pixmap,
         bar_x,
@@ -146,14 +150,26 @@ pub fn render_key_tile(
         },
     );
 
-    // Optional SVG icon in the upper half
+    // Optional SVG icon OR crisp built-in vector glyph in the upper half (always paired with text below)
+    let has_sub = model.sublabel.is_some_and(|s| !s.is_empty());
     let mut has_icon = false;
     if let Some(svg_path) = model.icon_svg {
-        let has_sub = model.sublabel.is_some_and(|s| !s.is_empty());
-        let icon_px = (sf * if has_sub { 0.31 } else { 0.36 }).round() as u32;
+        let icon_px = (sf * if has_sub { 0.30 } else { 0.35 }).round() as u32;
         let dst_x = ((sf - icon_px as f32) * 0.5).round() as i32;
-        let dst_y = (sf * if has_sub { 0.175 } else { 0.19 }).round() as i32;
+        let dst_y = (sf * if has_sub { 0.17 } else { 0.19 }).round() as i32;
         has_icon = draw_svg_box(&mut pixmap, svg_path, dst_x, dst_y, icon_px);
+    } else if let Some(glyph) = model.glyph {
+        let glyph_sz = sf * if has_sub { 0.26 } else { 0.30 };
+        let glyph_cy = sf * if has_sub { 0.33 } else { 0.37 };
+        let glyph_col = if model.pressed {
+            contrast_on(accent)
+        } else if model.active {
+            accent
+        } else {
+            surface.fg.lerp(accent, 0.45)
+        };
+        draw_tile_glyph(&mut pixmap, glyph, sf * 0.5, glyph_cy, glyph_sz, glyph_col);
+        has_icon = true;
     }
 
     // Label text (auto-fitted, optionally wrapped across 2 lines)
@@ -225,20 +241,25 @@ pub fn render_key_tile(
         }
     }
 
-    // Optional small sublabel near bottom
+    // Optional small sublabel near bottom (auto-fitted for long German/French/Japanese strings)
     if let Some(sub) = model.sublabel
         && !sub.is_empty()
     {
-        let sub_size = (sf * 0.115).max(9.0);
+        let max_sub_w = card_w - sf * 0.12;
+        let mut sub_size = (sf * 0.112).max(8.5);
+        let sw = measure_text(&fonts.regular, sub_size, sub);
+        if sw > max_sub_w && sw > 1.0 {
+            sub_size = (sub_size * max_sub_w / sw).max(6.5);
+        }
         draw_centered_text(
             &mut pixmap,
             &fonts.regular,
             sub_size,
             sub,
             sf * 0.5,
-            sf * 0.85,
+            sf * 0.855,
             if theme.mode == ThemeMode::Light && !model.pressed {
-                theme.foreground
+                theme.foreground.lerp(surface.muted, 0.35)
             } else {
                 sub_color
             },
@@ -288,7 +309,7 @@ fn render_gauge_tile(
     pixmap.fill(rgb_to_color(surface.bg));
 
     let pad = (sf * 0.055).max(3.0);
-    let radius = (sf * 0.14).max(6.0);
+    let radius = (sf * 0.085).max(4.0);
     let card_w = sf - pad * 2.0;
     fill_rounded(&mut pixmap, pad, pad, card_w, card_w, radius, card_bg);
     stroke_rounded(
@@ -385,7 +406,7 @@ fn render_gauge_tile(
         let track_color = if model.pressed {
             contrast_on(base_accent).lerp(base_accent, 0.72)
         } else {
-            surface.bg.lerp(surface.panel, 0.35)
+            surface.track
         };
         fill_rounded(
             &mut pixmap,
@@ -480,7 +501,7 @@ fn render_toggle_tile(
     pixmap.fill(rgb_to_color(surface.bg));
 
     let pad = (sf * 0.055).max(3.0);
-    let radius = (sf * 0.14).max(6.0);
+    let radius = (sf * 0.085).max(4.0);
     let card_w = sf - pad * 2.0;
     fill_rounded(&mut pixmap, pad, pad, card_w, card_w, radius, card_bg);
     stroke_rounded(
@@ -539,8 +560,13 @@ fn render_toggle_tile(
         );
     }
 
-    // Center title ("FAST")
-    let title_size = (sf * 0.21).max(11.0);
+    // Center title ("FAST" / "RAPIDE" / "SCHNELL" / "高速"), auto-fitted cleanly for i18n
+    let max_title_w = card_w - sf * 0.14;
+    let mut title_size = (sf * 0.205).max(10.5);
+    let tw = measure_text(&fonts.bold, title_size, title);
+    if tw > max_title_w && tw > 1.0 {
+        title_size = (title_size * max_title_w / tw).max(8.0);
+    }
     draw_centered_text(
         &mut pixmap,
         &fonts.bold,
@@ -551,9 +577,9 @@ fn render_toggle_tile(
         fg,
     );
 
-    // Bottom ON/OFF pill
+    // Bottom ON/OFF pill (auto-fitted for localized ON/OFF text)
     let pill_text = detail.unwrap_or(if on { "ON" } else { "OFF" });
-    let pill_w = sf * 0.46;
+    let pill_w = sf * 0.54;
     let pill_h = (sf * 0.19).max(14.0);
     let pill_x = (sf - pill_w) * 0.5;
     let pill_y = sf * 0.67;
@@ -562,7 +588,7 @@ fn render_toggle_tile(
     } else if on {
         accent
     } else {
-        surface.bg.lerp(surface.panel, 0.35)
+        surface.track
     };
     let pill_fg = if model.pressed {
         accent
@@ -577,13 +603,19 @@ fn render_toggle_tile(
         pill_y,
         pill_w,
         pill_h,
-        pill_h * 0.5,
+        (pill_h * 0.25).max(3.0),
         pill_bg,
     );
+    let mut pill_font = (sf * 0.115).max(8.5);
+    let pw = measure_text(&fonts.bold, pill_font, pill_text);
+    let max_pw = pill_w - 8.0;
+    if pw > max_pw && pw > 1.0 {
+        pill_font = (pill_font * max_pw / pw).max(6.5);
+    }
     draw_centered_text(
         &mut pixmap,
         &fonts.bold,
-        (sf * 0.115).max(8.5),
+        pill_font,
         pill_text,
         sf * 0.5,
         pill_y + pill_h * 0.72,
@@ -593,7 +625,7 @@ fn render_toggle_tile(
     pixmap
 }
 
-fn wrap_two_lines(font: &fontdue::Font, size: f32, text: &str, max_w: f32) -> Vec<String> {
+fn wrap_two_lines(font: &FontFace, size: f32, text: &str, max_w: f32) -> Vec<String> {
     if measure_text(font, size, text) <= max_w || !text.contains(' ') {
         return vec![text.to_string()];
     }

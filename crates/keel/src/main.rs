@@ -4,13 +4,19 @@ mod compositor;
 mod daemon;
 mod ipc;
 mod media;
+mod notifications;
+mod system;
+mod timer;
 mod watcher;
 
 use anyhow::{Context, Result, bail};
 use ipc::{KeyEffect, PulseStyle, Request, Response};
-use keel_core::{AgentStore, Config, OmarchyTheme, RgbMode, ScreenLayout, ThemeStyle};
+use keel_core::{
+    ActionConfig, AgentStore, Config, Locale, OmarchyTheme, RgbMode, ScreenLayout, ThemeStyle,
+};
 use keel_render::{DialHint, FontSet, ScreenModel, encode_png, render_deck_preview};
 use keel_streamdeck::ALL_DECKS;
+use notifications::SignalKind;
 use pico_args::Arguments;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -25,14 +31,20 @@ keel — unified Corsair RGB & Stream Deck daemon for Linux / Omarchy
 USAGE:
   keel daemon [--config PATH] [--socket PATH] [--exclude SLUG]...
   keel status [--json] [--socket PATH]
-  keel rgb set <theme|onboard|COLOR> [--style palette|gradient|duotone|accent] [--brightness 0..100] [--json]
+  keel signal <error|attention|warn|success|info> [TITLE] [BODY] [--duration SECS] [--device SLUG] [--no-rgb] [--no-toast] [--json]
+  keel agents [--json] [--socket PATH]
+  keel media [--json] [--socket PATH]
+  keel timer <start|pause|toggle|reset|status> [--minutes N] [--json] [--socket PATH]
+  keel locale [auto|en|fr|de|ja] [--json] [--socket PATH]
+  keel rgb set <theme|onboard|COLOR> [--style palette|gradient|duotone|accent|focus|aurora] [--brightness 0..100] [--json]
+  keel rgb style <next|prev|palette|gradient|duotone|accent|focus|aurora> [--json]
   keel rgb brightness <up|down|+N|-N|0..100> [STEP] [--json]
   keel rgb pulse <COLOR> [--style ripple|sweep|heartbeat|breathe] [--origin KEY] [--cycles N] [--duration SECS] [--json]
   keel rgb key <KEY[,KEY...]> <COLOR> [--effect steady|pulse] [--duration SECS] [--json]
   keel rgb clear [--json]
   keel page <NAME|next|prev> [--device SLUG] [--json]
   keel screen notify <TITLE> [BODY] [--duration SECS] [--device SLUG] [--json]
-  keel preview --device <SLUG> [--page NAME] --out <PNG> [--config PATH]
+  keel preview --device <SLUG> [--page NAME] [--locale en|fr|de|ja] [--theme PATH] --out <PNG> [--config PATH]
   keel reload [--json]
   keel check [--config PATH] [--json]
   keel --version | --help
@@ -96,6 +108,7 @@ fn run() -> Result<()> {
             let theme_path = cfg.theme_file();
             let theme_present = theme_path.exists();
             let theme = OmarchyTheme::load(&theme_path).unwrap_or_default();
+            let locale = cfg.resolved_locale();
             if json_out {
                 println!(
                     "{}",
@@ -107,15 +120,19 @@ fn run() -> Result<()> {
                         "theme_exists": theme_present,
                         "theme_accent": theme.accent.to_hex(),
                         "rgb_mode": cfg.rgb.mode,
+                        "rgb_style": cfg.rgb.style,
                         "brightness": cfg.rgb.brightness,
+                        "locale": locale.code(),
                     }))?
                 );
             } else {
                 println!(
-                    "ok: config={} (mode={:?}, brightness={}%) theme={} (accent={})",
+                    "ok: config={} (mode={:?}, style={:?}, brightness={}%, locale={}) theme={} (accent={})",
                     config_path.display(),
                     cfg.rgb.mode,
+                    cfg.rgb.style,
                     cfg.rgb.brightness,
+                    locale.code(),
                     if theme_present {
                         theme_path.display().to_string()
                     } else {
@@ -137,6 +154,24 @@ fn run() -> Result<()> {
             let resp = send_ipc(&socket, &Request::Reload)?;
             print_response(&resp, json_out)
         }
+        "signal" => handle_signal(args, &socket, json_out),
+        "agents" => {
+            reject_extra(args)?;
+            let resp = send_ipc(&socket, &Request::AgentsStatus)?;
+            print_response(&resp, json_out)
+        }
+        "media" => {
+            reject_extra(args)?;
+            let resp = send_ipc(&socket, &Request::MediaStatus)?;
+            print_response(&resp, json_out)
+        }
+        "timer" => handle_timer(args, &socket, json_out),
+        "locale" => {
+            let target: Option<String> = args.opt_free_from_str()?;
+            reject_extra(args)?;
+            let resp = send_ipc(&socket, &Request::Locale { target })?;
+            print_response(&resp, json_out)
+        }
         "rgb" => handle_rgb(args, &socket, json_out),
         "page" => {
             let device: Option<String> = args.opt_value_from_str("--device")?;
@@ -152,6 +187,48 @@ fn run() -> Result<()> {
     }
 }
 
+fn handle_signal(mut args: Arguments, socket: &Path, json_out: bool) -> Result<()> {
+    let device: Option<String> = args.opt_value_from_str("--device")?;
+    let duration_secs: f32 = args.opt_value_from_str("--duration")?.unwrap_or(4.0);
+    let no_rgb = args.contains("--no-rgb");
+    let no_toast = args.contains("--no-toast");
+    let kind_raw: String = args
+        .free_from_str()
+        .context("expected signal kind: error | attention | warn | success | info")?;
+    let kind = SignalKind::parse(&kind_raw).ok_or_else(|| {
+        anyhow::anyhow!(
+            "unknown signal kind '{kind_raw}' (expected error, attention, warn, success, or info)"
+        )
+    })?;
+    let title: Option<String> = args.opt_free_from_str()?;
+    let body: Option<String> = args.opt_free_from_str()?;
+    reject_extra(args)?;
+
+    let resp = send_ipc(
+        socket,
+        &Request::Signal {
+            kind,
+            title,
+            body,
+            device,
+            duration_secs,
+            no_rgb,
+            no_toast,
+        },
+    )?;
+    print_response(&resp, json_out)
+}
+
+fn handle_timer(mut args: Arguments, socket: &Path, json_out: bool) -> Result<()> {
+    let minutes: Option<u16> = args.opt_value_from_str("--minutes")?;
+    let action: String = args
+        .opt_free_from_str()?
+        .unwrap_or_else(|| "status".to_string());
+    reject_extra(args)?;
+    let resp = send_ipc(socket, &Request::Timer { action, minutes })?;
+    print_response(&resp, json_out)
+}
+
 fn handle_preview(mut args: Arguments) -> Result<()> {
     let config_path: PathBuf = args
         .opt_value_from_str("--config")?
@@ -160,6 +237,8 @@ fn handle_preview(mut args: Arguments) -> Result<()> {
         .value_from_str("--device")
         .context("expected --device <galleon-100-sd|stream-deck-plus|stream-deck-mini>")?;
     let page_name: Option<String> = args.opt_value_from_str("--page")?;
+    let locale_arg: Option<String> = args.opt_value_from_str("--locale")?;
+    let theme_arg: Option<PathBuf> = args.opt_value_from_str("--theme")?;
     let out_path: PathBuf = args
         .value_from_str("--out")
         .context("expected --out <PNG>")?;
@@ -170,7 +249,15 @@ fn handle_preview(mut args: Arguments) -> Result<()> {
         .find(|d| d.slug == slug)
         .ok_or_else(|| anyhow::anyhow!("unknown device slug '{slug}'"))?;
     let cfg = Config::load_or_default(&config_path)?;
-    let theme = OmarchyTheme::load(&cfg.theme_file()).unwrap_or_default();
+    let theme_path = theme_arg.unwrap_or_else(|| cfg.theme_file());
+    let theme = OmarchyTheme::load(&theme_path).unwrap_or_default();
+    let locale = match locale_arg {
+        Some(raw) => Locale::parse(&raw).ok_or_else(|| {
+            anyhow::anyhow!("unsupported --locale '{raw}' (expected en, fr, de, or ja)")
+        })?,
+        None => cfg.resolved_locale(),
+    };
+    let tr = locale.strings();
     let fonts = FontSet::load_system()?;
     let deck_cfg = cfg.deck_config_for(spec.slug);
     let (page_idx, page) = match page_name {
@@ -193,36 +280,76 @@ fn handle_preview(mut args: Arguments) -> Result<()> {
         .color
         .as_deref()
         .and_then(|c| theme.resolve_color(c).ok());
+    let loc_page_name = tr.localize_page(&page.name).to_string();
+    let live_sys = if layout == ScreenLayout::System {
+        Some(system::fetch_live_preview_system(
+            false,
+            cfg.rgb.style.name().to_string(),
+            false,
+            25 * 60,
+            25 * 60,
+        ))
+    } else {
+        None
+    };
+
+    let live_tile = agents_ui::TileLiveState {
+        muted: false,
+        nightlight_on: live_sys.as_ref().is_some_and(|s| s.nightlight_on),
+        dnd_on: false,
+        focus_running: false,
+        focus_label: "25:00".to_string(),
+        rgb_style: cfg.rgb.style.name().to_string(),
+    };
+
     let screen = ScreenModel {
-        page_name: page.name.clone(),
-        page_accent,
         layout,
+        locale,
+        page_name: loc_page_name.clone(),
+        page_accent,
         volume_percent: Some(68),
         muted: false,
         notification: None,
-        agents: agents_ui::build_dashboard_rows(&agents, &theme),
+        agents: agents_ui::build_dashboard_rows(&agents, locale, &theme),
         media: if layout == ScreenLayout::Media {
             media::fetch_live_preview_media()
         } else {
             None
         },
+        system: live_sys,
         dials: deck_cfg
-            .dials
+            .effective_dials(page_idx)
             .iter()
-            .map(|d| DialHint {
-                title: d.title.clone(),
-                value: if d.title.eq_ignore_ascii_case("Page") {
-                    page.name.clone()
-                } else if d.title.eq_ignore_ascii_case("Volume") {
-                    "68%".to_string()
-                } else if d.title.eq_ignore_ascii_case("Space") {
-                    "Prev / Next".to_string()
-                } else if d.title.eq_ignore_ascii_case("RGB") {
-                    format!("{}%", cfg.rgb.brightness)
-                } else {
-                    "Ready".to_string()
-                },
-                accent: None,
+            .map(|d| {
+                let (value, progress) = match d.turn.as_ref() {
+                    Some(ActionConfig::Page { .. }) => (loc_page_name.clone(), None),
+                    Some(ActionConfig::Volume { .. }) => ("68%".to_string(), Some(0.68)),
+                    Some(ActionConfig::RgbBrightness { .. }) => (
+                        format!("{}%", cfg.rgb.brightness),
+                        Some(f32::from(cfg.rgb.brightness) / 100.0),
+                    ),
+                    Some(ActionConfig::WorkspaceStep | ActionConfig::AgentBucketStep) => {
+                        (tr.prev_next.to_string(), None)
+                    }
+                    Some(ActionConfig::Media { command })
+                        if command.eq_ignore_ascii_case("step") =>
+                    {
+                        (tr.prev_next.to_string(), None)
+                    }
+                    Some(ActionConfig::Media { command })
+                        if command.eq_ignore_ascii_case("source-step") =>
+                    {
+                        (tr.prev_next.to_string(), None)
+                    }
+                    Some(ActionConfig::FocusTimer { .. }) => ("25:00".to_string(), Some(0.0)),
+                    _ => (tr.ready.to_string(), None),
+                };
+                DialHint {
+                    title: tr.localize_dial_title(&d.title).to_string(),
+                    value,
+                    accent: None,
+                    progress,
+                }
             })
             .collect(),
     };
@@ -230,7 +357,7 @@ fn handle_preview(mut args: Arguments) -> Result<()> {
     let resolved: Vec<agents_ui::ResolvedTile> = (0..spec.key_count() as u8)
         .map(|i| {
             let kc = page.keys.iter().find(|k| k.key == i);
-            agents_ui::resolve_key_tile(kc, page_accent, 0, &agents, &theme)
+            agents_ui::resolve_key_tile(kc, page_accent, 0, &agents, &live_tile, locale, &theme)
         })
         .collect();
     let tiles: Vec<_> = resolved.iter().map(|t| t.as_model(false)).collect();
@@ -240,9 +367,10 @@ fn handle_preview(mut args: Arguments) -> Result<()> {
     fs::write(&out_path, png)
         .with_context(|| format!("failed to write preview PNG to {}", out_path.display()))?;
     println!(
-        "wrote preview ({}x{}) to {}",
+        "wrote preview ({}x{}, locale={}) to {}",
         pm.width(),
         pm.height(),
+        locale.code(),
         out_path.display()
     );
     Ok(())
@@ -278,10 +406,17 @@ fn handle_screen(mut args: Arguments, socket: &Path, json_out: bool) -> Result<(
 
 fn handle_rgb(mut args: Arguments, socket: &Path, json_out: bool) -> Result<()> {
     let Some(sub) = args.subcommand()? else {
-        bail!("expected rgb subcommand: set | brightness | pulse | key | clear");
+        bail!("expected rgb subcommand: set | style | brightness | pulse | key | clear");
     };
 
     let req = match sub.as_str() {
+        "style" => {
+            let target: String = args
+                .free_from_str()
+                .context("expected style: next | prev | palette | gradient | duotone | accent | focus | aurora")?;
+            reject_extra(args)?;
+            Request::RgbStyle { target }
+        }
         "brightness" => {
             let arg: String = args
                 .free_from_str()
@@ -395,7 +530,7 @@ fn handle_rgb(mut args: Arguments, socket: &Path, json_out: bool) -> Result<()> 
         }
         other => {
             bail!(
-                "unknown rgb subcommand '{other}' (expected set | brightness | pulse | key | clear)"
+                "unknown rgb subcommand '{other}' (expected set | style | brightness | pulse | key | clear)"
             )
         }
     };
@@ -430,11 +565,13 @@ fn print_response(resp: &Response, json_out: bool) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(resp)?);
     } else if let Some(status) = &resp.status {
         println!(
-            "keel {} | mode={:?} style={:?} brightness={}% overlays={}",
+            "keel {} | mode={:?} style={:?} brightness={}% locale={} dnd={} overlays={}",
             status.version,
             status.rgb_mode,
             status.theme_style,
             status.brightness,
+            status.locale,
+            if status.dnd { "on" } else { "off" },
             status.active_overlays
         );
         println!(
@@ -479,13 +616,11 @@ fn print_response(resp: &Response, json_out: bool) -> Result<()> {
 }
 
 fn parse_style(s: &str) -> Result<ThemeStyle> {
-    match s.to_ascii_lowercase().as_str() {
-        "palette" => Ok(ThemeStyle::Palette),
-        "gradient" => Ok(ThemeStyle::Gradient),
-        "duotone" => Ok(ThemeStyle::Duotone),
-        "accent" => Ok(ThemeStyle::Accent),
-        _ => bail!("invalid style '{s}' (expected palette, gradient, duotone, or accent)"),
-    }
+    ThemeStyle::parse(s).ok_or_else(|| {
+        anyhow::anyhow!(
+            "invalid style '{s}' (expected palette, gradient, duotone, accent, focus, or aurora)"
+        )
+    })
 }
 
 fn parse_pulse_style(s: &str) -> Result<PulseStyle> {

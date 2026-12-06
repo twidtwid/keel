@@ -12,7 +12,9 @@ mode = "theme"
 #   "palette"  - multi-zone theme palette (midnight base alphas, magenta modifiers, cyan nav/Enter, accent F-row, red Esc, tri-gradient lightbar & dials)
 #   "gradient" - smooth full-board horizontal gradient across magenta -> accent -> cyan
 #   "duotone"  - calibrated two-tone (deep theme base alphas, vivid accent frame)
-#   "accent"   - all LEDs in the calibrated theme accent color
+#   "accent"   - all LEDs in the calibrated theme accent color (honors Omarchy sibling keyboard.rgb)
+#   "focus"    - minimal, low-distraction coding layout (quiet alphas, crisp accent anchors)
+#   "aurora"   - slow, meditative spatial drift across the active Omarchy theme palette
 style = "palette"
 
 # Static color used when mode = "solid" (hex #rrggbb or named color)
@@ -33,6 +35,19 @@ dial_rings = true
 # Override path to Omarchy's active colors.toml (optional; auto-detected by default)
 # theme_file = "~/.local/state/omarchy/current/theme/colors.toml"
 
+[i18n]
+# Display language for Stream Deck keys, dials, and OLED screens:
+#   "auto" - follow Omarchy's live ~/.config/omarchy/language via inotify (default)
+#   "en" | "fr" | "de" | "ja" - pin a specific locale
+locale = "auto"
+
+[notifications]
+# Reactive Omarchy desktop notification bridge (~/.local/state/omarchy/notifications/live.json)
+enabled = true
+rgb_pulses = true
+oled_toasts = true
+respect_dnd = true
+
 [agents]
 # Live AI agent telemetry reads Omarchy's ~/.local/state/omarchy/agents/usage/*.json via inotify
 # (zero redundant API polling). Optional overrides:
@@ -44,8 +59,9 @@ rgb_alerts = true
 
 # Optional per-deck overrides (galleon-100-sd, stream-deck-plus, stream-deck-mini).
 # Custom `pages` and `dials` merge independently over built-in Omarchy defaults.
-# Each page may set `screen = "default" | "agents" | "media"`; omitting `screen` inherits page 1's `screen`.
-# Full schema and all 17 action types: docs/CONFIGURATION.md
+# Each page may set `screen = "default" | "agents" | "media" | "system"` (omitting inherits page 1)
+# and optional per-page `dials` (omitting inherits deck-level `dials`).
+# Full schema and all 22 action types: docs/CONFIGURATION.md
 #
 # [decks.galleon-100-sd]
 # enabled = true

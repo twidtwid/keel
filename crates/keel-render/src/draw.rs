@@ -6,6 +6,7 @@ use tiny_skia::{Color, FillRule, Paint, Path, PathBuilder, Pixmap, Stroke, Trans
 pub struct ThemeSurface {
     pub bg: Rgb,
     pub panel: Rgb,
+    pub track: Rgb,
     pub fg: Rgb,
     pub muted: Rgb,
 }
@@ -42,9 +43,16 @@ impl ThemeSurface {
         } else {
             raw_muted
         };
+        // Recessed track / inactive pill surface with crisp definition on both dark and light themes.
+        let track = if theme.mode == keel_core::ThemeMode::Light {
+            panel.lerp(muted, 0.24)
+        } else {
+            bg.lerp(panel, 0.35)
+        };
         Self {
             bg,
             panel,
+            track,
             fg,
             muted,
         }

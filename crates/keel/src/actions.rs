@@ -573,6 +573,43 @@ pub fn spawn_media(command: &str) {
 
 /// Trigger Omarchy's own agent usage collector (`omarchy-agent-usage-update --limits-only`),
 /// optionally scoped to a single agent ID.
+pub fn spawn_media_step(command: &str, steps: i32) {
+    let resolved = match command.trim().to_ascii_lowercase().as_str() {
+        "step" => {
+            if steps >= 0 {
+                "next"
+            } else {
+                "previous"
+            }
+        }
+        "source-step" => {
+            if steps >= 0 {
+                "source-switch"
+            } else {
+                "source-prev"
+            }
+        }
+        other => {
+            spawn_media(other);
+            return;
+        }
+    };
+    spawn_media(resolved);
+}
+
+pub fn spawn_omarchy_toggle(target: &str) {
+    let bin = match target.trim().to_ascii_lowercase().as_str() {
+        "nightlight" | "night" => "omarchy-toggle-nightlight",
+        "dnd" | "notifications" | "silence" => "omarchy-toggle-notification-silencing",
+        "idle" => "omarchy-toggle-idle",
+        other => {
+            eprintln!("keel: unknown omarchy toggle target '{other}'");
+            return;
+        }
+    };
+    spawn_detached(Command::new(bin));
+}
+
 pub fn spawn_agent_refresh(agent: Option<&str>) {
     let mut cmd = Command::new("omarchy-agent-usage-update");
     cmd.arg("--limits-only");

@@ -28,11 +28,16 @@ For first-time installation from source, see [llms.txt](../../../llms.txt).
 # Inspect live daemon state, active Omarchy theme, RGB devices, and connected decks
 keel status [--json]
 
+# Semantic signals, live telemetry, timer, and locale (all support --json)
+keel signal <error|attention|warn|success|info> [TITLE] [BODY] [--duration 4] [--no-rgb] [--no-toast]
+keel agents [--json]
+keel media [--json]
+keel timer <start|pause|toggle|reset|status> [--minutes 25] [--json]
+keel locale [auto|en|fr|de|ja] [--json]
+
 # Keyboard & dial ring RGB
-keel rgb set theme --style palette       # multi-zone Omarchy theme (default)
-keel rgb set theme --style gradient      # full-board magenta -> accent -> cyan
-keel rgb set theme --style duotone       # deep base alphas + accent frame
-keel rgb set theme --style accent        # solid calibrated theme accent
+keel rgb set theme --style palette       # palette | gradient | duotone | accent | focus | aurora
+keel rgb style next|prev|<style>         # cycle or switch RGB theme style
 keel rgb set '#7aa2f7' --brightness 85   # solid color
 keel rgb brightness up|down|+10|-10|80   # step (±10% default) or set brightness
 keel rgb set onboard                     # release back to keyboard hardware profile

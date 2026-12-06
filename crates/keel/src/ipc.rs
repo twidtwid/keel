@@ -1,3 +1,5 @@
+use crate::notifications::SignalKind;
+use crate::timer::FocusTimerStatus;
 use keel_core::{RgbKind, RgbMode, ThemeMode, ThemeStyle};
 use serde::{Deserialize, Serialize};
 
@@ -55,6 +57,35 @@ pub enum Request {
         #[serde(default = "default_notify_secs")]
         duration_secs: f32,
     },
+    RgbStyle {
+        target: String,
+    },
+    Signal {
+        kind: SignalKind,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        body: Option<String>,
+        #[serde(default)]
+        device: Option<String>,
+        #[serde(default = "default_notify_secs")]
+        duration_secs: f32,
+        #[serde(default)]
+        no_rgb: bool,
+        #[serde(default)]
+        no_toast: bool,
+    },
+    Timer {
+        action: String,
+        #[serde(default)]
+        minutes: Option<u16>,
+    },
+    Locale {
+        #[serde(default)]
+        target: Option<String>,
+    },
+    AgentsStatus,
+    MediaStatus,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -125,6 +156,9 @@ pub struct ThemeSummary {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonStatus {
     pub version: String,
+    pub locale: String,
+    pub dnd: bool,
+    pub timer: FocusTimerStatus,
     pub rgb_mode: RgbMode,
     pub theme_style: ThemeStyle,
     pub brightness: u8,
@@ -142,6 +176,8 @@ pub struct Response {
     pub message: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<DaemonStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<serde_json::Value>,
 }
 
 impl Response {
@@ -151,6 +187,17 @@ impl Response {
             ok: true,
             message: Some(msg.into()),
             status: None,
+            data: None,
+        }
+    }
+
+    #[must_use]
+    pub fn ok_data(msg: impl Into<String>, data: serde_json::Value) -> Self {
+        Self {
+            ok: true,
+            message: Some(msg.into()),
+            status: None,
+            data: Some(data),
         }
     }
 
@@ -160,6 +207,7 @@ impl Response {
             ok: false,
             message: Some(msg.into()),
             status: None,
+            data: None,
         }
     }
 
@@ -169,6 +217,7 @@ impl Response {
             ok: true,
             message: None,
             status: Some(status),
+            data: None,
         }
     }
 }

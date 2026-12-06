@@ -111,7 +111,13 @@ After `keel.service` is running cleanly, briefly ask the user if they want any o
 ```bash
 keel status [--json]
 keel check [--config PATH] [--json]
-keel rgb set theme [--style palette|gradient|duotone|accent] [--brightness 0..100]
+keel signal <error|attention|warn|success|info> [TITLE] [BODY] [--json]
+keel agents [--json]
+keel media [--json]
+keel timer <start|pause|toggle|reset|status> [--minutes 25] [--json]
+keel locale [auto|en|fr|de|ja] [--json]
+keel rgb set theme [--style palette|gradient|duotone|accent|focus|aurora] [--brightness 0..100]
+keel rgb style <next|prev|palette|gradient|duotone|accent|focus|aurora> [--json]
 keel rgb set onboard
 keel rgb set '#7aa2f7'
 keel rgb brightness <up|down|+N|-N|0..100> [STEP] [--json]

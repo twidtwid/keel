@@ -28,6 +28,9 @@ pub struct OmarchyTheme {
     pub blue: Rgb,
     pub cyan: Rgb,
     pub magenta: Rgb,
+    /// Optional explicit keyboard RGB hint from Omarchy's sibling `keyboard.rgb` file.
+    #[serde(default)]
+    pub keyboard_rgb: Option<Rgb>,
     pub colors: BTreeMap<String, Rgb>,
 }
 
@@ -48,6 +51,7 @@ impl Default for OmarchyTheme {
             blue: Rgb::new(0x7A, 0xA2, 0xF7),
             cyan: Rgb::new(0x44, 0x9D, 0xAB),
             magenta: Rgb::new(0xAD, 0x8E, 0xE6),
+            keyboard_rgb: None,
             colors: BTreeMap::new(),
         }
     }
@@ -65,12 +69,23 @@ impl OmarchyTheme {
         PathBuf::from(home).join(".local/state/omarchy/current/theme/colors.toml")
     }
 
-    /// Load and parse an Omarchy `colors.toml`. Accepts quoted values, bare values,
-    /// and trailing `#` comments per Omarchy's theming conventions.
+    /// Load and parse an Omarchy `colors.toml` (and optional sibling `keyboard.rgb` hint).
+    /// Accepts quoted values, bare values, and trailing `#` comments per Omarchy conventions.
     pub fn load(path: &Path) -> Result<Self> {
         let raw = fs::read_to_string(path)
             .with_context(|| format!("failed to read Omarchy theme at {}", path.display()))?;
-        Ok(Self::parse(&raw))
+        let mut theme = Self::parse(&raw);
+        if let Some(dir) = path.parent()
+            && let Ok(kb_raw) = fs::read_to_string(dir.join("keyboard.rgb"))
+            && let Some(first) = kb_raw
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty() && !l.starts_with('#'))
+            && let Ok(rgb) = Rgb::parse_spec(first)
+        {
+            theme.keyboard_rgb = Some(rgb);
+        }
+        Ok(theme)
     }
 
     #[must_use]
@@ -193,6 +208,15 @@ impl OmarchyTheme {
             .get("bright_red")
             .copied()
             .unwrap_or(self.red)
+            .to_led()
+    }
+
+    #[must_use]
+    pub fn led_green(&self) -> Rgb {
+        self.colors
+            .get("bright_green")
+            .copied()
+            .unwrap_or(self.green)
             .to_led()
     }
 

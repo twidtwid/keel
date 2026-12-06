@@ -2,6 +2,7 @@ pub mod agents;
 pub mod color;
 pub mod config;
 pub mod device;
+pub mod i18n;
 pub mod theme;
 
 pub use agents::{
@@ -11,11 +12,12 @@ pub use agents::{
 };
 pub use color::Rgb;
 pub use config::{
-    ActionConfig, AgentsConfig, Config, DeckConfig, DialConfig, KeyConfig, OmarchyConfig,
-    PageConfig, RgbConfig, RgbMode, ScreenLayout, ThemeStyle,
+    ActionConfig, AgentsConfig, Config, DeckConfig, DialConfig, I18nConfig, KeyConfig,
+    NotificationsConfig, OmarchyConfig, PageConfig, RgbConfig, RgbMode, ScreenLayout, ThemeStyle,
 };
 pub use device::{
     DeckDevice, DeckEvent, DeckSpec, DeviceId, HostControlState, ImageEncoding, RgbDevice, RgbKind,
     RgbSpec,
 };
+pub use i18n::{Locale, Strings};
 pub use theme::{OmarchyTheme, ThemeMode};

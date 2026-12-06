@@ -2,10 +2,44 @@ use anyhow::{Context, Result};
 use fontdue::{Font, FontSettings};
 use std::fs;
 use std::path::Path;
+use std::sync::OnceLock;
+
+/// A Latin/symbol font face paired with lazy Noto CJK JP fallback so Japanese UI copy
+/// and CJK media titles render cleanly without paying 19 MB load cost when unused.
+pub struct FontFace {
+    primary: Font,
+    cjk_candidates: &'static [&'static str],
+    cjk_fallback: OnceLock<Option<Font>>,
+}
+
+impl FontFace {
+    fn new(primary: Font, cjk_candidates: &'static [&'static str]) -> Self {
+        Self {
+            primary,
+            cjk_candidates,
+            cjk_fallback: OnceLock::new(),
+        }
+    }
+
+    fn font_for(&self, ch: char) -> &Font {
+        if ch.is_ascii() || self.primary.lookup_glyph_index(ch) != 0 {
+            return &self.primary;
+        }
+        let fallback = self
+            .cjk_fallback
+            .get_or_init(|| load_cjk_font(self.cjk_candidates));
+        if let Some(cjk) = fallback
+            && cjk.lookup_glyph_index(ch) != 0
+        {
+            return cjk;
+        }
+        &self.primary
+    }
+}
 
 pub struct FontSet {
-    pub regular: Font,
-    pub bold: Font,
+    pub regular: FontFace,
+    pub bold: FontFace,
 }
 
 const BOLD_CANDIDATES: &[&str] = &[
@@ -22,6 +56,17 @@ const REGULAR_CANDIDATES: &[&str] = &[
     "/usr/share/fonts/TTF/DejaVuSans.ttf",
     "/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Regular.ttf",
     "/usr/share/fonts/Adwaita/AdwaitaSans-Regular.ttf",
+];
+
+const CJK_BOLD_CANDIDATES: &[&str] = &[
+    "/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc",
+    "/usr/share/fonts/noto-cjk/NotoSansCJK-Medium.ttc",
+    "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+];
+
+const CJK_REGULAR_CANDIDATES: &[&str] = &[
+    "/usr/share/fonts/noto-cjk/NotoSansCJK-Medium.ttc",
+    "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
 ];
 
 impl FontSet {
@@ -45,7 +90,10 @@ impl FontSet {
                 .map_err(|e| anyhow::anyhow!("failed to parse bold font: {e}"))?,
             None => regular.clone(),
         };
-        Ok(Self { regular, bold })
+        Ok(Self {
+            regular: FontFace::new(regular, CJK_REGULAR_CANDIDATES),
+            bold: FontFace::new(bold, CJK_BOLD_CANDIDATES),
+        })
     }
 
     pub fn load_from_path(path: &Path) -> Result<Self> {
@@ -54,8 +102,8 @@ impl FontSet {
         let font = Font::from_bytes(bytes, FontSettings::default())
             .map_err(|e| anyhow::anyhow!("failed to parse font: {e}"))?;
         Ok(Self {
-            bold: font.clone(),
-            regular: font,
+            bold: FontFace::new(font.clone(), CJK_BOLD_CANDIDATES),
+            regular: FontFace::new(font, CJK_REGULAR_CANDIDATES),
         })
     }
 }
@@ -69,18 +117,33 @@ fn find_first_font(candidates: &[&str]) -> Option<Vec<u8>> {
     None
 }
 
-/// Measure single-line text width in pixels.
+fn load_cjk_font(candidates: &[&str]) -> Option<Font> {
+    let settings = FontSettings {
+        collection_index: 0, // Index 0 in NotoSansCJK-*.ttc is Noto Sans CJK JP
+        ..FontSettings::default()
+    };
+    for path in candidates {
+        if let Ok(bytes) = fs::read(path)
+            && let Ok(font) = Font::from_bytes(bytes, settings)
+        {
+            return Some(font);
+        }
+    }
+    None
+}
+
+/// Measure single-line text width in pixels (with per-character CJK fallback).
 #[must_use]
-pub fn measure_text(font: &Font, size: f32, text: &str) -> f32 {
+pub fn measure_text(face: &FontFace, size: f32, text: &str) -> f32 {
     text.chars()
-        .map(|ch| font.metrics(ch, size).advance_width)
+        .map(|ch| face.font_for(ch).metrics(ch, size).advance_width)
         .sum()
 }
 
 /// Draw anti-aliased text onto a `tiny_skia::Pixmap` at `(x, baseline_y)`.
 pub fn draw_text(
     pixmap: &mut tiny_skia::Pixmap,
-    font: &Font,
+    face: &FontFace,
     size: f32,
     text: &str,
     x: f32,
@@ -93,6 +156,7 @@ pub fn draw_text(
     let mut cursor_x = x;
 
     for ch in text.chars() {
+        let font = face.font_for(ch);
         let (metrics, bitmap) = font.rasterize(ch, size);
         let gx = cursor_x.round() as i32 + metrics.xmin;
         let gy = baseline_y.round() as i32 - metrics.height as i32 - metrics.ymin;
@@ -129,21 +193,35 @@ pub fn draw_text(
 
 pub fn draw_centered_text(
     pixmap: &mut tiny_skia::Pixmap,
-    font: &Font,
+    face: &FontFace,
     size: f32,
     text: &str,
     center_x: f32,
     baseline_y: f32,
     color: keel_core::Rgb,
 ) {
-    let w = measure_text(font, size, text);
+    let w = measure_text(face, size, text);
     draw_text(
         pixmap,
-        font,
+        face,
         size,
         text,
         center_x - w * 0.5,
         baseline_y,
         color,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loads_system_font_and_measures_latin_and_cjk() {
+        let Ok(fonts) = FontSet::load_system() else {
+            return; // headless container without system fonts
+        };
+        assert!(measure_text(&fonts.bold, 20.0, "Omarchy") > 20.0);
+        assert!(measure_text(&fonts.bold, 20.0, "再生中") > 20.0);
+    }
 }

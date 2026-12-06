@@ -2,10 +2,10 @@ use crate::draw::{
     ThemeSurface, contrast_on, draw_svg_box, fill_rounded, rgb_to_color, rounded_rect,
     stroke_rounded,
 };
-use crate::font::{FontSet, draw_centered_text, draw_text, measure_text};
+use crate::font::{FontFace, FontSet, draw_centered_text, draw_text, measure_text};
 use crate::tile::{KeyTileModel, render_key_tile};
 use chrono::Local;
-use keel_core::{DeckSpec, OmarchyTheme, Rgb, ScreenLayout, threshold_color};
+use keel_core::{DeckSpec, Locale, OmarchyTheme, Rgb, ScreenLayout, threshold_color};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tiny_skia::{FillRule, FilterQuality, Mask, Pixmap, PixmapPaint, Transform};
@@ -15,6 +15,25 @@ pub struct DialHint {
     pub title: String,
     pub value: String,
     pub accent: Option<Rgb>,
+    /// Optional 0.0..=1.0 progress bar shown cleanly inside Stream Deck+ touchstrip dial columns.
+    pub progress: Option<f32>,
+}
+
+/// Live system & Omarchy focus state displayed on `ScreenLayout::System` (Galleon 100 SD OLED).
+#[derive(Debug, Clone, Default)]
+pub struct SystemHudModel {
+    pub active_workspace: Option<i32>,
+    pub occupied_workspaces: Vec<i32>,
+    pub cpu_percent: u8,
+    pub temp_c: Option<u8>,
+    pub mem_used_gib: f32,
+    pub mem_total_gib: f32,
+    pub focus_running: bool,
+    pub focus_remaining_secs: u32,
+    pub focus_total_secs: u32,
+    pub nightlight_on: bool,
+    pub dnd_on: bool,
+    pub rgb_style: String,
 }
 
 /// One provider row displayed in the `ScreenLayout::Agents` dashboard (Galleon OLED & SD+ strip).
@@ -83,6 +102,7 @@ pub struct MediaNowPlaying {
 #[derive(Debug, Clone)]
 pub struct ScreenModel {
     pub layout: ScreenLayout,
+    pub locale: Locale,
     pub page_name: String,
     pub page_accent: Option<Rgb>,
     pub volume_percent: Option<u8>,
@@ -91,6 +111,7 @@ pub struct ScreenModel {
     pub dials: Vec<DialHint>,
     pub agents: Vec<AgentDashboardRow>,
     pub media: Option<MediaNowPlaying>,
+    pub system: Option<SystemHudModel>,
 }
 
 /// Returns `true` if a screen of `(width, height)` uses the tall layout with a live clock
@@ -116,10 +137,11 @@ pub fn render_screen(
             ScreenLayout::Default => render_tall_screen(width, height, model, theme, fonts),
             ScreenLayout::Agents => render_tall_agents_screen(width, height, model, theme, fonts),
             ScreenLayout::Media => render_tall_media_screen(width, height, model, theme, fonts),
+            ScreenLayout::System => render_tall_system_screen(width, height, model, theme, fonts),
         }
     } else {
         match model.layout {
-            ScreenLayout::Default | ScreenLayout::Media => {
+            ScreenLayout::Default | ScreenLayout::Media | ScreenLayout::System => {
                 render_touchstrip(width, height, model, theme, fonts)
             }
             ScreenLayout::Agents => render_agents_touchstrip(width, height, model, theme, fonts),
@@ -143,9 +165,11 @@ fn render_tall_screen(
     let ThemeSurface {
         bg,
         panel,
+        track,
         fg,
         muted,
     } = ThemeSurface::from_theme(theme);
+    let _ = track;
     let accent = model.page_accent.unwrap_or(theme.accent);
 
     pm.fill(rgb_to_color(bg));
@@ -161,7 +185,7 @@ fn render_tall_screen(
         &mut pm, pad, wf, accent, theme.red, panel, fg, muted, model, None, fonts,
     );
 
-    // Center hero: either transient toast notification OR spacious clock + date
+    // Center hero: either transient toast notification OR spacious clock + localized date
     if let Some((title, body)) = &model.notification {
         draw_tall_toast(
             &mut pm, pad, wf, hf, accent, panel, fg, muted, title, body, fonts,
@@ -170,7 +194,7 @@ fn render_tall_screen(
         let time_str = now.format("%H:%M").to_string();
         draw_centered_text(&mut pm, &fonts.bold, 134.0, &time_str, wf * 0.5, 240.0, fg);
 
-        let date_str = now.format("%A, %b %-d").to_string();
+        let date_str = model.locale.format_long_date(now);
         draw_centered_text(
             &mut pm,
             &fonts.regular,
@@ -205,9 +229,11 @@ fn render_tall_agents_screen(
     let ThemeSurface {
         bg,
         panel,
+        track,
         fg,
         muted,
     } = ThemeSurface::from_theme(theme);
+    let _ = track;
     let accent = model.page_accent.unwrap_or(theme.accent);
 
     pm.fill(rgb_to_color(bg));
@@ -215,7 +241,7 @@ fn render_tall_agents_screen(
 
     let pad = 24.0;
     let now = Local::now();
-    let clock_str = now.format("%H:%M · %a %-d").to_string();
+    let clock_str = model.locale.format_compact_clock(now);
 
     // Compact dial pills anchored top-left & top-right under Galleon's dials, subtle clock centered
     draw_tall_top_dials(
@@ -238,6 +264,7 @@ fn render_tall_agents_screen(
         );
     } else {
         let rows = &model.agents[..model.agents.len().min(3)];
+        let tr = model.locale.strings();
         let top_y = 74.0;
         let row_h = 88.0;
         let gap = 12.0;
@@ -245,7 +272,7 @@ fn render_tall_agents_screen(
 
         for (idx, row) in rows.iter().enumerate() {
             let y = top_y + (idx as f32) * (row_h + gap);
-            fill_rounded(&mut pm, pad, y, card_w, row_h, 14.0, panel);
+            fill_rounded(&mut pm, pad, y, card_w, row_h, 8.0, panel);
             let bar_col = row.primary_pct.map_or(row.accent, |p| {
                 threshold_color(p, row.accent, theme.yellow, theme.red)
             });
@@ -255,7 +282,7 @@ fn render_tall_agents_screen(
                 y + 14.0,
                 5.0,
                 row_h - 28.0,
-                2.5,
+                2.0,
                 bar_col,
             );
 
@@ -270,13 +297,13 @@ fn render_tall_agents_screen(
 
             let mut sub_x = name_x;
             if row.fast_mode == Some(true) {
-                let fast_w = 56.0;
-                fill_rounded(&mut pm, sub_x, y + 50.0, fast_w, 20.0, 10.0, row.accent);
+                let fast_w = (measure_text(&fonts.bold, 12.5, tr.fast) + 18.0).max(52.0);
+                fill_rounded(&mut pm, sub_x, y + 50.0, fast_w, 20.0, 5.0, row.accent);
                 draw_centered_text(
                     &mut pm,
                     &fonts.bold,
                     12.5,
-                    "FAST",
+                    tr.fast,
                     sub_x + fast_w * 0.5,
                     y + 64.5,
                     contrast_on(row.accent),
@@ -329,15 +356,7 @@ fn render_tall_agents_screen(
 
                 let track_y = y + 51.0;
                 let track_h = 14.0;
-                fill_rounded(
-                    &mut pm,
-                    meter_x,
-                    track_y,
-                    meter_w,
-                    track_h,
-                    7.0,
-                    bg.lerp(panel, 0.35),
-                );
+                fill_rounded(&mut pm, meter_x, track_y, meter_w, track_h, 7.0, track);
                 if pct > 0 {
                     let fill_w = (meter_w * (f32::from(pct.min(100)) / 100.0)).max(track_h);
                     fill_rounded(
@@ -368,7 +387,7 @@ fn render_tall_agents_screen(
             }
 
             // Right pill: live CTX % (if available), otherwise TODAY tokens or placeholder
-            let right_w = 128.0;
+            let right_w = 132.0;
             let right_x = pad + card_w - right_w - 14.0;
             let right_y = y + 14.0;
             let right_h = row_h - 28.0;
@@ -378,16 +397,21 @@ fn render_tall_agents_screen(
                 right_y,
                 right_w,
                 right_h,
-                11.0,
+                6.0,
                 bg.lerp(panel, 0.35),
             );
             if let Some(ctx) = row.context_pct {
                 let ctx_col = threshold_color(ctx, theme.green, theme.yellow, theme.red);
+                let mut hdr_sz = 12.5;
+                let hw = measure_text(&fonts.regular, hdr_sz, tr.context);
+                if hw > right_w - 14.0 && hw > 1.0 {
+                    hdr_sz = (hdr_sz * (right_w - 14.0) / hw).max(9.0);
+                }
                 draw_centered_text(
                     &mut pm,
                     &fonts.regular,
-                    13.0,
-                    "CONTEXT",
+                    hdr_sz,
+                    tr.context,
                     right_x + right_w * 0.5,
                     right_y + 21.0,
                     muted,
@@ -402,20 +426,23 @@ fn render_tall_agents_screen(
                     ctx_col,
                 );
             } else {
-                let fallback = if row.primary_pct.is_some() && !row.status_text.is_empty() {
+                let is_today = row.primary_pct.is_some() && !row.status_text.is_empty();
+                let fallback = if is_today {
                     row.status_text.as_str()
                 } else {
                     "—"
                 };
+                let pill_hdr = if is_today { tr.today } else { tr.context };
+                let mut hdr_sz = 12.5;
+                let hw = measure_text(&fonts.regular, hdr_sz, pill_hdr);
+                if hw > right_w - 14.0 && hw > 1.0 {
+                    hdr_sz = (hdr_sz * (right_w - 14.0) / hw).max(9.0);
+                }
                 draw_centered_text(
                     &mut pm,
                     &fonts.regular,
-                    13.0,
-                    if row.primary_pct.is_some() && !row.status_text.is_empty() {
-                        "TODAY"
-                    } else {
-                        "CONTEXT"
-                    },
+                    hdr_sz,
+                    pill_hdr,
                     right_x + right_w * 0.5,
                     right_y + 21.0,
                     muted,
@@ -456,9 +483,11 @@ fn render_tall_media_screen(
     let ThemeSurface {
         bg,
         panel,
+        track,
         fg,
         muted,
     } = ThemeSurface::from_theme(theme);
+    let _ = track;
     let base_accent = model.page_accent.unwrap_or(theme.accent);
     let media_active = model.media.as_ref().filter(|m| m.has_media);
     let art_accent = media_active.and_then(|m| m.art.as_ref().and_then(|a| a.accent));
@@ -469,7 +498,7 @@ fn render_tall_media_screen(
 
     let pad = 24.0;
     let now = Local::now();
-    let clock_str = now.format("%H:%M · %a %-d").to_string();
+    let clock_str = model.locale.format_compact_clock(now);
 
     draw_tall_top_dials(
         &mut pm,
@@ -494,9 +523,10 @@ fn render_tall_media_screen(
 
     let Some(media) = media_active else {
         // Serene fallback clock when nothing is playing
+        let tr = model.locale.strings();
         let time_str = now.format("%H:%M").to_string();
         draw_centered_text(&mut pm, &fonts.bold, 126.0, &time_str, wf * 0.5, 224.0, fg);
-        let date_str = now.format("%A, %b %-d").to_string();
+        let date_str = model.locale.format_long_date(now);
         draw_centered_text(
             &mut pm,
             &fonts.regular,
@@ -506,16 +536,16 @@ fn render_tall_media_screen(
             274.0,
             muted,
         );
-        let pill_w = 216.0;
+        let pill_w = (measure_text(&fonts.regular, 15.5, tr.no_media) + 42.0).max(200.0);
         let pill_h = 32.0;
         let pill_x = (wf - pill_w) * 0.5;
         let pill_y = 308.0;
-        fill_rounded(&mut pm, pill_x, pill_y, pill_w, pill_h, 16.0, panel);
+        fill_rounded(&mut pm, pill_x, pill_y, pill_w, pill_h, 6.0, panel);
         draw_centered_text(
             &mut pm,
             &fonts.regular,
             15.5,
-            "No media playing",
+            tr.no_media,
             wf * 0.5,
             pill_y + 21.0,
             muted,
@@ -523,19 +553,20 @@ fn render_tall_media_screen(
         return pm;
     };
 
-    // Main Now Playing card subtly tinted with artwork accent
+    let tr = model.locale.strings();
+    // Main Now Playing card subtly tinted with artwork accent (crisp Omarchy 8px radius)
     let card_x = pad;
     let card_y = 74.0;
     let card_w = wf - pad * 2.0;
     let card_h = (hf - card_y - 22.0).max(240.0);
     let card_bg = panel.lerp(accent, 0.05);
-    fill_rounded(&mut pm, card_x, card_y, card_w, card_h, 16.0, card_bg);
+    fill_rounded(&mut pm, card_x, card_y, card_w, card_h, 8.0, card_bg);
 
     // Left: crisp 240×240 cover-cropped rounded album art
     let art_size = (card_h - 44.0).clamp(180.0, 244.0);
     let art_x = card_x + 22.0;
     let art_y = card_y + (card_h - art_size) * 0.5;
-    let art_r = 14.0;
+    let art_r = 8.0;
     if let Some(art) = &media.art {
         draw_rounded_album_art(&mut pm, &art.pixmap, art_x, art_y, art_size, art_r);
         stroke_rounded(
@@ -574,7 +605,7 @@ fn render_tall_media_screen(
         accent,
     );
 
-    let state_txt = if media.playing { "PLAYING" } else { "PAUSED" };
+    let state_txt = if media.playing { tr.playing } else { tr.paused };
     let state_w = measure_text(&fonts.bold, 12.5, state_txt);
     draw_text(
         &mut pm,
@@ -588,7 +619,7 @@ fn render_tall_media_screen(
 
     // Track title (up to 2 cleanly wrapped lines with ellipsis)
     let title_raw = if media.title.is_empty() {
-        "Unknown Track"
+        tr.unknown_track
     } else {
         media.title.as_str()
     };
@@ -828,7 +859,358 @@ fn extract_vibrant_accent(pm: &Pixmap) -> Option<Rgb> {
     Some(rgb)
 }
 
-fn truncate_text(font: &fontdue::Font, size: f32, text: &str, max_w: f32) -> String {
+/// Tall 720×384 Omarchy System & Focus HUD (Galleon 100 SD OLED):
+/// Top dial pills, live Hyprland workspace strip, and a clean 2×2 functional grid
+/// (CPU, Memory, Focus Timer, and Omarchy Nightlight / DND / RGB Style status).
+fn render_tall_system_screen(
+    width: u16,
+    height: u16,
+    model: &ScreenModel,
+    theme: &OmarchyTheme,
+    fonts: &FontSet,
+) -> Pixmap {
+    let w = u32::from(width);
+    let h = u32::from(height);
+    let wf = w as f32;
+    let hf = h as f32;
+    let mut pm = Pixmap::new(w, h).expect("valid screen size");
+
+    let ThemeSurface {
+        bg,
+        panel,
+        track,
+        fg,
+        muted,
+    } = ThemeSurface::from_theme(theme);
+    let _ = track;
+    let accent = model.page_accent.unwrap_or(theme.accent);
+    let tr = model.locale.strings();
+
+    pm.fill(rgb_to_color(bg));
+    fill_rounded(&mut pm, 0.0, 0.0, wf, 5.0, 0.0, accent);
+
+    let pad = 24.0;
+    let now = Local::now();
+    let clock_str = model.locale.format_compact_clock(now);
+
+    draw_tall_top_dials(
+        &mut pm,
+        pad,
+        wf,
+        accent,
+        theme.red,
+        panel,
+        fg,
+        muted,
+        model,
+        Some(&clock_str),
+        fonts,
+    );
+
+    if let Some((title, body)) = &model.notification {
+        draw_tall_toast(
+            &mut pm, pad, wf, hf, accent, panel, fg, muted, title, body, fonts,
+        );
+        return pm;
+    }
+
+    let sys = model.system.clone().unwrap_or_default();
+    let full_w = wf - pad * 2.0;
+
+    // 1. Live Hyprland workspace strip (y = 70..120)
+    let ws_y = 70.0;
+    let ws_h = 50.0;
+    fill_rounded(&mut pm, pad, ws_y, full_w, ws_h, 8.0, panel);
+    let ws_label_fit = truncate_text(&fonts.bold, 13.5, tr.workspaces, 165.0);
+    draw_text(
+        &mut pm,
+        &fonts.bold,
+        13.5,
+        &ws_label_fit,
+        pad + 16.0,
+        ws_y + 30.0,
+        muted,
+    );
+
+    let pills_x = pad + 190.0;
+    let pills_w = full_w - 206.0;
+    let count = 6usize;
+    let ws_gap = 10.0;
+    let pill_w = (pills_w - ws_gap * ((count - 1) as f32)) / count as f32;
+    let ws_start = match sys.active_workspace {
+        Some(active) if active > count as i32 => active - (count as i32) + 1,
+        _ => 1,
+    };
+    for slot in 0..count {
+        let ws_id = ws_start + slot as i32;
+        let px = pills_x + (slot as f32) * (pill_w + ws_gap);
+        let is_active = sys.active_workspace == Some(ws_id);
+        let is_occ = sys.occupied_workspaces.contains(&ws_id);
+        let pill_bg = if is_active { accent } else { track };
+        fill_rounded(&mut pm, px, ws_y + 9.0, pill_w, ws_h - 18.0, 6.0, pill_bg);
+        if is_occ && !is_active {
+            stroke_rounded(
+                &mut pm,
+                (px, ws_y + 9.0, pill_w, ws_h - 18.0),
+                6.0,
+                accent.lerp(muted, 0.45),
+                1.5,
+            );
+        }
+        draw_centered_text(
+            &mut pm,
+            &fonts.bold,
+            17.0,
+            &ws_id.to_string(),
+            px + pill_w * 0.5,
+            ws_y + 31.5,
+            if is_active {
+                contrast_on(accent)
+            } else if is_occ {
+                fg
+            } else {
+                muted
+            },
+        );
+    }
+
+    // 2. Functional 2×2 telemetry grid (y = 132..362)
+    let grid_y = 132.0;
+    let gap = 12.0;
+    let cell_w = (full_w - gap) * 0.5;
+    let cell_h = ((hf - grid_y - 20.0 - gap) * 0.5).max(96.0);
+
+    // Top-left: CPU
+    let cpu_col = if sys.cpu_percent >= 85 {
+        theme.red
+    } else if sys.cpu_percent >= 60 {
+        theme.yellow
+    } else {
+        accent
+    };
+    let cpu_right = sys.temp_c.map_or_else(String::new, |t| format!("{t}°C"));
+    draw_sys_meter_card(
+        &mut pm,
+        pad,
+        grid_y,
+        cell_w,
+        cell_h,
+        tr.cpu,
+        &format!("{}%", sys.cpu_percent),
+        &cpu_right,
+        f32::from(sys.cpu_percent) / 100.0,
+        cpu_col,
+        bg,
+        panel,
+        fg,
+        muted,
+        fonts,
+    );
+
+    // Top-right: Memory
+    let mem_frac = if sys.mem_total_gib > 0.1 {
+        (sys.mem_used_gib / sys.mem_total_gib).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let mem_col = if mem_frac >= 0.88 {
+        theme.red
+    } else if mem_frac >= 0.72 {
+        theme.yellow
+    } else {
+        theme.cyan
+    };
+    let mem_val = if sys.mem_total_gib > 0.1 {
+        format!("{:.1} / {:.0}G", sys.mem_used_gib, sys.mem_total_gib)
+    } else {
+        "—".to_string()
+    };
+    let mem_pct_txt = format!("{}%", (mem_frac * 100.0).round() as u8);
+    draw_sys_meter_card(
+        &mut pm,
+        pad + cell_w + gap,
+        grid_y,
+        cell_w,
+        cell_h,
+        tr.memory,
+        &mem_val,
+        &mem_pct_txt,
+        mem_frac,
+        mem_col,
+        bg,
+        panel,
+        fg,
+        muted,
+        fonts,
+    );
+
+    // Bottom-left: Focus Timer
+    let row2_y = grid_y + cell_h + gap;
+    let mins = sys.focus_remaining_secs / 60;
+    let secs = sys.focus_remaining_secs % 60;
+    let focus_val = format!("{mins:02}:{secs:02}");
+    let focus_frac = if sys.focus_total_secs > 0 {
+        1.0 - (sys.focus_remaining_secs as f32 / sys.focus_total_secs as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let focus_col = if sys.focus_running {
+        theme.green
+    } else {
+        accent
+    };
+    let focus_badge = if sys.focus_running {
+        tr.running
+    } else {
+        tr.ready
+    };
+    draw_sys_meter_card(
+        &mut pm,
+        pad,
+        row2_y,
+        cell_w,
+        cell_h,
+        tr.focus_timer,
+        &focus_val,
+        focus_badge,
+        if sys.focus_running { focus_frac } else { 0.0 },
+        focus_col,
+        bg,
+        panel,
+        fg,
+        muted,
+        fonts,
+    );
+
+    // Bottom-right: Omarchy Status (Nightlight / DND / RGB Style)
+    let sx = pad + cell_w + gap;
+    fill_rounded(&mut pm, sx, row2_y, cell_w, cell_h, 8.0, panel);
+    let inner_x = sx + 16.0;
+    let inner_w = cell_w - 32.0;
+    let chip_gap = 8.0;
+    let chip_w = (inner_w - chip_gap * 2.0) / 3.0;
+    let chip_y = row2_y + 14.0;
+    let chip_h = cell_h - 28.0;
+
+    let style_val = if sys.rgb_style.is_empty() {
+        "PALETTE".to_string()
+    } else {
+        sys.rgb_style.to_ascii_uppercase()
+    };
+    let chips = [
+        (
+            tr.nightlight,
+            if sys.nightlight_on { tr.on } else { tr.off },
+            sys.nightlight_on,
+            theme.yellow,
+        ),
+        (
+            tr.dnd,
+            if sys.dnd_on { tr.on } else { tr.off },
+            sys.dnd_on,
+            theme.red,
+        ),
+        (tr.style, style_val.as_str(), true, accent),
+    ];
+    for (ci, (lbl, val, lit, col)) in chips.iter().enumerate() {
+        let cx = inner_x + (ci as f32) * (chip_w + chip_gap);
+        fill_rounded(&mut pm, cx, chip_y, chip_w, chip_h, 6.0, track);
+        if *lit {
+            fill_rounded(
+                &mut pm,
+                cx + 10.0,
+                chip_y + 5.0,
+                chip_w - 20.0,
+                3.0,
+                1.5,
+                *col,
+            );
+        }
+        let max_cw = chip_w - 10.0;
+        let mut l_sz = 11.5;
+        let lw = measure_text(&fonts.regular, l_sz, lbl);
+        if lw > max_cw && lw > 1.0 {
+            l_sz = (l_sz * max_cw / lw).max(8.5);
+        }
+        draw_centered_text(
+            &mut pm,
+            &fonts.regular,
+            l_sz,
+            lbl,
+            cx + chip_w * 0.5,
+            chip_y + 27.0,
+            muted,
+        );
+        let mut v_sz = 15.5;
+        let vw = measure_text(&fonts.bold, v_sz, val);
+        if vw > max_cw && vw > 1.0 {
+            v_sz = (v_sz * max_cw / vw).max(9.5);
+        }
+        draw_centered_text(
+            &mut pm,
+            &fonts.bold,
+            v_sz,
+            val,
+            cx + chip_w * 0.5,
+            chip_y + 54.0,
+            if *lit { *col } else { muted },
+        );
+    }
+
+    pm
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_sys_meter_card(
+    pm: &mut Pixmap,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    title: &str,
+    value: &str,
+    right_tag: &str,
+    frac: f32,
+    bar_col: Rgb,
+    bg: Rgb,
+    panel: Rgb,
+    fg: Rgb,
+    muted: Rgb,
+    fonts: &FontSet,
+) {
+    fill_rounded(pm, x, y, w, h, 8.0, panel);
+    fill_rounded(pm, x + 12.0, y + 14.0, 4.0, h - 28.0, 2.0, bar_col);
+    let tx = x + 28.0;
+    let right_x = x + w - 16.0;
+
+    draw_text(pm, &fonts.bold, 13.5, title, tx, y + 29.0, muted);
+    if !right_tag.is_empty() {
+        let rw = measure_text(&fonts.bold, 13.5, right_tag);
+        draw_text(
+            pm,
+            &fonts.bold,
+            13.5,
+            right_tag,
+            right_x - rw,
+            y + 29.0,
+            bar_col,
+        );
+    }
+
+    let val_fit = truncate_text(&fonts.bold, 28.0, value, w - 44.0);
+    draw_text(pm, &fonts.bold, 28.0, &val_fit, tx, y + 66.0, fg);
+
+    let bar_w = w - 44.0;
+    let bar_y = y + h - 22.0;
+    fill_rounded(pm, tx, bar_y, bar_w, 8.0, 4.0, bg.lerp(panel, 0.35));
+    let f = frac.clamp(0.0, 1.0);
+    if f > 0.01 {
+        let fw = (bar_w * f).max(8.0);
+        fill_rounded(pm, tx, bar_y, fw.min(bar_w), 8.0, 4.0, bar_col);
+    }
+}
+
+fn truncate_text(font: &FontFace, size: f32, text: &str, max_w: f32) -> String {
     if measure_text(font, size, text) <= max_w {
         return text.to_string();
     }
@@ -848,7 +1230,7 @@ fn truncate_text(font: &fontdue::Font, size: f32, text: &str, max_w: f32) -> Str
 }
 
 fn wrap_and_truncate(
-    font: &fontdue::Font,
+    font: &FontFace,
     size: f32,
     text: &str,
     max_w: f32,
@@ -912,13 +1294,14 @@ fn draw_tall_top_dials(
     let pill_h = 38.0;
 
     // Left dial pill (defaults to current Page)
+    let tr = model.locale.strings();
     let (left_k, left_v, left_accent) = match model.dials.first() {
         Some(d) => (
-            short_dial_tag(&d.title),
+            tr.localize_dial_title(&d.title),
             d.value.as_str(),
             d.accent.unwrap_or(accent),
         ),
-        None => ("PAGE", model.page_name.as_str(), accent),
+        None => (tr.page_tag, model.page_name.as_str(), accent),
     };
     draw_top_dial_pill(
         pm,
@@ -950,8 +1333,9 @@ fn draw_tall_top_dials(
 
     // Right dial pill (e.g. VOL · 68% or VOL · Muted)
     if let Some(right) = model.dials.get(1) {
-        let right_k = short_dial_tag(&right.title);
+        let right_k = tr.localize_dial_title(&right.title);
         let is_muted = right.value.eq_ignore_ascii_case("Muted")
+            || right.value == tr.muted
             || (right.title.eq_ignore_ascii_case("Volume") && model.muted);
         let right_accent = if is_muted {
             danger
@@ -975,16 +1359,6 @@ fn draw_tall_top_dials(
     }
 }
 
-fn short_dial_tag(title: &str) -> &str {
-    if title.eq_ignore_ascii_case("Volume") {
-        "VOL"
-    } else if title.eq_ignore_ascii_case("Page") {
-        "PAGE"
-    } else {
-        title
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn draw_top_dial_pill(
     pm: &mut Pixmap,
@@ -1000,7 +1374,7 @@ fn draw_top_dial_pill(
     right_aligned: bool,
     fonts: &FontSet,
 ) {
-    let key_upper = key_label.to_ascii_uppercase();
+    let key_upper = key_label.to_uppercase();
     let k_w = measure_text(&fonts.bold, 13.5, &key_upper);
     let v_w = measure_text(&fonts.bold, 18.5, value_label);
     let inner_gap = 10.0;
@@ -1012,8 +1386,8 @@ fn draw_top_dial_pill(
         anchor_x
     };
 
-    fill_rounded(pm, x, y, pill_w, h, 10.0, panel);
-    fill_rounded(pm, x + 8.0, y + 8.0, 4.0, h - 16.0, 2.0, accent);
+    fill_rounded(pm, x, y, pill_w, h, 6.0, panel);
+    fill_rounded(pm, x + 7.0, y + 7.0, 4.0, h - 14.0, 2.0, accent);
 
     let text_x = x + bar_pad + 4.0;
     draw_text(pm, &fonts.bold, 13.5, &key_upper, text_x, y + 24.0, muted);
@@ -1079,9 +1453,11 @@ fn render_touchstrip(
     let ThemeSurface {
         bg,
         panel,
+        track,
         fg,
         muted,
     } = ThemeSurface::from_theme(theme);
+    let _ = track;
     let accent = model.page_accent.unwrap_or(theme.accent);
 
     pm.fill(rgb_to_color(bg));
@@ -1101,26 +1477,53 @@ fn render_touchstrip(
     for (i, dial) in model.dials.iter().enumerate() {
         let x = pad + (i as f32) * (col_w + gap);
         let col_accent = dial.accent.unwrap_or(accent);
-        fill_rounded(&mut pm, x, 6.0, col_w, hf - 12.0, 10.0, panel);
-        fill_rounded(&mut pm, x + 16.0, 12.0, col_w - 32.0, 4.0, 2.0, col_accent);
+        fill_rounded(&mut pm, x, 6.0, col_w, hf - 12.0, 7.0, panel);
+        fill_rounded(&mut pm, x + 14.0, 11.0, col_w - 28.0, 3.5, 1.75, col_accent);
+
+        let title_str = dial.title.to_uppercase();
+        let max_w = col_w - 18.0;
+        let mut t_size = 14.5;
+        let tw = measure_text(&fonts.regular, t_size, &title_str);
+        if tw > max_w && tw > 1.0 {
+            t_size = (t_size * max_w / tw).max(10.0);
+        }
         draw_centered_text(
             &mut pm,
             &fonts.regular,
-            16.0,
-            &dial.title.to_uppercase(),
+            t_size,
+            &title_str,
             x + col_w * 0.5,
-            40.0,
+            37.0,
             muted,
         );
+
+        let val_y = if dial.progress.is_some() { 68.0 } else { 72.0 };
+        let mut v_size = 22.0;
+        let vw = measure_text(&fonts.bold, v_size, &dial.value);
+        if vw > max_w && vw > 1.0 {
+            v_size = (v_size * max_w / vw).max(12.0);
+        }
         draw_centered_text(
             &mut pm,
             &fonts.bold,
-            24.0,
+            v_size,
             &dial.value,
             x + col_w * 0.5,
-            74.0,
+            val_y,
             fg,
         );
+
+        if let Some(frac) = dial.progress {
+            let bar_x = x + 16.0;
+            let bar_w = col_w - 32.0;
+            let bar_y = hf - 19.0;
+            fill_rounded(&mut pm, bar_x, bar_y, bar_w, 5.0, 2.5, track);
+            let f = frac.clamp(0.0, 1.0);
+            if f > 0.01 {
+                let fw = (bar_w * f).max(5.0);
+                fill_rounded(&mut pm, bar_x, bar_y, fw.min(bar_w), 5.0, 2.5, col_accent);
+            }
+        }
     }
 
     pm
@@ -1144,9 +1547,11 @@ fn render_agents_touchstrip(
     let ThemeSurface {
         bg,
         panel,
+        track,
         fg,
         muted,
     } = ThemeSurface::from_theme(theme);
+    let _ = track;
     let accent = model.page_accent.unwrap_or(theme.accent);
 
     pm.fill(rgb_to_color(bg));
@@ -1391,6 +1796,7 @@ pub fn render_deck_preview(
                 label: "",
                 sublabel: None,
                 icon_svg: None,
+                glyph: None,
                 accent_override: None,
                 pressed: false,
                 active: false,

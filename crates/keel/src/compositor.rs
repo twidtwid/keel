@@ -67,6 +67,9 @@ pub struct RgbCompositor {
     brightness: u8,
     solid_color: Rgb,
     theme: OmarchyTheme,
+    started_at: Instant,
+    muted_indicator: bool,
+    focus_indicator: bool,
     overlays: Vec<TimedOverlay>,
     render_state: RgbRenderState,
 }
@@ -80,6 +83,9 @@ impl RgbCompositor {
             brightness: cfg.brightness.min(100),
             solid_color,
             theme,
+            started_at: Instant::now(),
+            muted_indicator: false,
+            focus_indicator: false,
             overlays: Vec::new(),
             render_state: RgbRenderState::Dirty,
         }
@@ -165,9 +171,42 @@ impl RgbCompositor {
         self.render_state = RgbRenderState::Dirty;
     }
 
-    pub fn set_theme(&mut self, theme: OmarchyTheme) {
+    /// Update theme and, if the palette actually changed while in `RgbMode::Theme`,
+    /// launch a crisp 1.1s radial wave celebrating the new Omarchy theme.
+    pub fn set_theme_animated(&mut self, theme: OmarchyTheme, led_count: usize, now: Instant) {
+        let changed = theme.accent != self.theme.accent
+            || theme.background != self.theme.background
+            || theme.mode != self.theme.mode;
         self.theme = theme;
+        if changed && self.mode == RgbMode::Theme {
+            let _ = self.add_pulse(
+                "accent",
+                PulseStyle::Ripple,
+                None,
+                1.0,
+                1.15,
+                led_count,
+                now,
+            );
+        }
         self.render_state = RgbRenderState::Dirty;
+    }
+
+    /// Switch RGB theme style (entering `RgbMode::Theme`) and return the active style.
+    pub fn set_style(&mut self, style: ThemeStyle) -> ThemeStyle {
+        self.mode = RgbMode::Theme;
+        self.style = style;
+        self.render_state = RgbRenderState::Dirty;
+        style
+    }
+
+    /// Update subtle live hardware indicators on LampArray dial rings (muted / active focus).
+    pub fn set_dial_indicators(&mut self, muted: bool, focus_active: bool) {
+        if self.muted_indicator != muted || self.focus_indicator != focus_active {
+            self.muted_indicator = muted;
+            self.focus_indicator = focus_active;
+            self.render_state = RgbRenderState::Dirty;
+        }
     }
 
     pub fn set_mode(&mut self, mode: RgbMode) {
@@ -350,7 +389,8 @@ impl RgbCompositor {
 
     #[must_use]
     pub fn has_animation(&self) -> bool {
-        self.overlays.iter().any(TimedOverlay::is_animated)
+        (self.mode == RgbMode::Theme && self.style == ThemeStyle::Aurora)
+            || self.overlays.iter().any(TimedOverlay::is_animated)
     }
 
     #[must_use]
@@ -364,7 +404,12 @@ impl RgbCompositor {
         match self.mode {
             RgbMode::Theme => match self.style {
                 ThemeStyle::Accent => {
-                    let c = self.theme.led_accent().scale_percent(self.brightness);
+                    let c = self
+                        .theme
+                        .keyboard_rgb
+                        .map(Rgb::to_led)
+                        .unwrap_or_else(|| self.theme.led_accent())
+                        .scale_percent(self.brightness);
                     frame.fill(c);
                 }
                 ThemeStyle::Duotone => {
@@ -419,6 +464,45 @@ impl RgbCompositor {
                             grad.scale(0.58)
                         } else {
                             grad
+                        };
+                        *slot = toned.scale_percent(self.brightness);
+                    }
+                }
+                ThemeStyle::Focus => {
+                    // Calm, low-distraction coding layout: quiet alphas, crisp accent anchors.
+                    let dim_alpha = self.theme.keyboard_base_color().scale(0.36);
+                    let dim_mod = self.theme.keyboard_base_color().scale(0.58);
+                    let accent = self.theme.led_accent();
+                    let cyan = self.theme.led_cyan();
+                    let red = self.theme.led_red();
+                    for (idx, slot) in frame.iter_mut().enumerate() {
+                        let raw = match led_zone(idx) {
+                            KeyZone::Alpha => dim_alpha,
+                            KeyZone::Modifier => dim_mod,
+                            KeyZone::Escape => red.scale(0.85),
+                            KeyZone::Enter => accent,
+                            KeyZone::Function => accent.scale(0.75),
+                            KeyZone::Navigation => cyan.scale(0.82),
+                            KeyZone::AccentBar => accent.scale(0.65),
+                        };
+                        *slot = raw.scale_percent(self.brightness);
+                    }
+                }
+                ThemeStyle::Aurora => {
+                    // Slow, meditative 0.12 Hz spatial drift across the active Omarchy theme palette.
+                    let t_sec = now.saturating_duration_since(self.started_at).as_secs_f32();
+                    let phase = t_sec * 0.12 * TAU;
+                    let magenta = self.theme.led_magenta();
+                    let accent = self.theme.led_accent();
+                    let cyan = self.theme.led_cyan();
+                    for (idx, slot) in frame.iter_mut().enumerate() {
+                        let (x, y) = led_position(idx, led_count);
+                        let wave = 0.5 + 0.5 * ((x * 2.2 + y * 1.1) * TAU * 0.45 - phase).sin();
+                        let base = sample_tri_gradient(magenta, accent, cyan, wave);
+                        let toned = if is_alpha_led(idx) {
+                            base.scale(0.54)
+                        } else {
+                            base.scale(0.92)
                         };
                         *slot = toned.scale_percent(self.brightness);
                     }
@@ -509,15 +593,40 @@ impl RgbCompositor {
                         *slot = sample_tri_gradient(magenta, accent, cyan, t);
                     }
                 }
-                ThemeStyle::Duotone | ThemeStyle::Accent => {
+                ThemeStyle::Duotone | ThemeStyle::Accent | ThemeStyle::Focus => {
                     let base = self.theme.led_accent().scale_percent(self.brightness);
                     frame.fill(base);
+                }
+                ThemeStyle::Aurora => {
+                    let t_sec = now.saturating_duration_since(self.started_at).as_secs_f32();
+                    let phase = t_sec * 0.12 * TAU;
+                    let magenta = self.theme.led_magenta().scale_percent(self.brightness);
+                    let accent = self.theme.led_accent().scale_percent(self.brightness);
+                    let cyan = self.theme.led_cyan().scale_percent(self.brightness);
+                    for (i, slot) in frame.iter_mut().enumerate() {
+                        let wave = 0.5 + 0.5 * ((i as f32) * 0.9 - phase).sin();
+                        *slot = sample_tri_gradient(magenta, accent, cyan, wave);
+                    }
                 }
             },
             RgbMode::Solid => {
                 frame.fill(self.solid_color.to_led().scale_percent(self.brightness));
             }
             RgbMode::Onboard => {}
+        }
+
+        // Subtle live status accents on Galleon's two dial rings (Dial 0 = Focus, Dial 1 = Muted)
+        if self.mode != RgbMode::Onboard {
+            if self.focus_indicator
+                && let Some(slot) = frame.first_mut()
+            {
+                *slot = self.theme.led_green().scale_percent(self.brightness);
+            }
+            if self.muted_indicator
+                && let Some(slot) = frame.get_mut(1)
+            {
+                *slot = self.theme.led_red().scale_percent(self.brightness);
+            }
         }
 
         for overlay in &self.overlays {

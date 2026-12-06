@@ -1,25 +1,29 @@
 use crate::actions::{
     KeySource, VirtualKeypad, adjust_volume, read_system_volume, reap_children, spawn_agent_launch,
-    spawn_agent_panel, spawn_agent_refresh, spawn_hyprctl, spawn_media, spawn_shell, toggle_mute,
+    spawn_agent_panel, spawn_agent_refresh, spawn_hyprctl, spawn_media_step, spawn_omarchy_toggle,
+    spawn_shell, toggle_mute,
 };
 use crate::agents_ui::{
-    build_dashboard_rows, format_context_toast, format_usage_toast, resolve_key_tile,
+    TileLiveState, build_dashboard_rows, format_context_toast, format_usage_toast, resolve_key_tile,
 };
 use crate::compositor::RgbCompositor;
 use crate::ipc::{
     DaemonStatus, DeckStatus, DeviceStatus, PulseStyle, Request, Response, ThemeSummary,
 };
 use crate::media::MediaService;
+use crate::notifications::{NotificationBridge, SignalKind};
+use crate::system::SystemService;
+use crate::timer::FocusTimer;
 use crate::watcher::{AgentWatcher, FileWatcher};
 use anyhow::{Context, Result};
 use chrono::{Local, Timelike};
 use keel_core::{
-    ActionConfig, AgentStore, Config, DeckConfig, DeckDevice, DeckEvent, LowAlertTracker,
-    OmarchyTheme, Rgb, RgbDevice, RgbKind, RgbMode, ScreenLayout,
+    ActionConfig, AgentStore, Config, DeckConfig, DeckDevice, DeckEvent, Locale, LowAlertTracker,
+    OmarchyTheme, Rgb, RgbDevice, RgbKind, RgbMode, ScreenLayout, ThemeStyle,
 };
 use keel_render::{
-    DialHint, FontSet, ScreenModel, encode_for_deck, encode_jpeg, render_key_tile, render_screen,
-    screen_shows_clock,
+    DialHint, FontSet, ScreenModel, SystemHudModel, encode_for_deck, encode_jpeg, render_key_tile,
+    render_screen, screen_shows_clock,
 };
 use keel_streamdeck::HidrawDeckDevice;
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
@@ -410,49 +414,135 @@ impl ManagedDeck {
         Ok(())
     }
 
+    fn mark_live_widgets_dirty(&mut self) {
+        if let Some(page) = self.config.pages.get(self.active_page) {
+            for kc in &page.keys {
+                if matches!(
+                    kc.action,
+                    ActionConfig::Mute
+                        | ActionConfig::FocusTimer { .. }
+                        | ActionConfig::OmarchyToggle { .. }
+                        | ActionConfig::RgbStyle { .. }
+                ) {
+                    self.dirty.mark_key(kc.key);
+                }
+            }
+        }
+        self.dirty.mark_screen();
+    }
+
+    fn step_all_usage_buckets(&mut self, delta: i32, agents: &AgentStore) {
+        let Some(page) = self.config.pages.get(self.active_page) else {
+            return;
+        };
+        let usage_keys: Vec<(u8, usize)> = page
+            .keys
+            .iter()
+            .filter_map(|kc| {
+                if let ActionConfig::AgentUsage { agent } = &kc.action {
+                    Some((kc.key, agents.get(agent).cycle_len().max(1)))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for (key, len) in usage_keys {
+            let entry = self
+                .usage_bucket_cycle
+                .entry((self.active_page, key))
+                .or_insert(0);
+            let cur = (*entry as isize + delta as isize).rem_euclid(len as isize) as usize;
+            *entry = cur;
+            self.dirty.mark_key(key);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn build_screen_model(
         &self,
         theme: &OmarchyTheme,
         agents: &AgentStore,
         media: &MediaService,
+        system: &SystemService,
+        timer: &FocusTimer,
+        dnd_on: bool,
+        rgb_style: ThemeStyle,
+        locale: Locale,
         volume: (Option<u8>, bool),
         rgb_brightness: u8,
         now: Instant,
     ) -> ScreenModel {
         let notif = self.screen.active_toast(now);
         let layout = self.effective_screen_layout();
+        let tr = locale.strings();
 
-        let page_name = self.current_page_name();
+        let raw_page_name = self.current_page_name();
+        let page_name = tr.localize_page(&raw_page_name).to_string();
         let dials = self
             .config
-            .dials
+            .effective_dials(self.active_page)
             .iter()
             .map(|d| {
-                let value = match d.turn.as_ref() {
-                    Some(ActionConfig::Page { .. }) => page_name.clone(),
+                let loc_title = tr.localize_dial_title(&d.title).to_string();
+                let (value, progress, accent) = match d.turn.as_ref() {
+                    Some(ActionConfig::Page { .. }) => (page_name.clone(), None, None),
                     Some(ActionConfig::Volume { .. }) => {
                         if volume.1 {
-                            "Muted".to_string()
+                            (tr.muted.to_string(), Some(0.0), Some(theme.red))
                         } else {
-                            volume
-                                .0
-                                .map_or_else(|| "Audio".to_string(), |v| format!("{v}%"))
+                            let pct = volume.0;
+                            (
+                                pct.map_or_else(|| "—".to_string(), |v| format!("{v}%")),
+                                pct.map(|v| f32::from(v) / 100.0),
+                                None,
+                            )
                         }
                     }
-                    Some(ActionConfig::RgbBrightness { .. }) => format!("{rgb_brightness}%"),
-                    Some(ActionConfig::WorkspaceStep) => "Prev / Next".to_string(),
-                    _ => d.title.clone(),
+                    Some(ActionConfig::RgbBrightness { .. }) => (
+                        format!("{rgb_brightness}%"),
+                        Some(f32::from(rgb_brightness) / 100.0),
+                        None,
+                    ),
+                    Some(ActionConfig::WorkspaceStep) => (tr.prev_next.to_string(), None, None),
+                    Some(ActionConfig::Media { command })
+                        if command.eq_ignore_ascii_case("step") =>
+                    {
+                        (tr.prev_next.to_string(), None, None)
+                    }
+                    Some(ActionConfig::Media { command })
+                        if command.eq_ignore_ascii_case("source-step") =>
+                    {
+                        let m = media.snapshot();
+                        let src = if m.has_media && !m.source.is_empty() {
+                            m.source
+                        } else {
+                            tr.prev_next.to_string()
+                        };
+                        (src, None, None)
+                    }
+                    Some(ActionConfig::AgentBucketStep) => (tr.prev_next.to_string(), None, None),
+                    Some(ActionConfig::FocusTimer { .. }) => (
+                        timer.formatted_remaining(),
+                        Some(timer.progress()),
+                        if timer.is_running() {
+                            Some(theme.green)
+                        } else {
+                            None
+                        },
+                    ),
+                    _ => (tr.ready.to_string(), None, None),
                 };
                 DialHint {
-                    title: d.title.clone(),
+                    title: loc_title,
                     value,
-                    accent: None,
+                    accent,
+                    progress,
                 }
             })
             .collect();
 
         let agent_rows = if layout == ScreenLayout::Agents {
-            build_dashboard_rows(agents, theme)
+            build_dashboard_rows(agents, locale, theme)
         } else {
             Vec::new()
         };
@@ -461,9 +551,30 @@ impl ManagedDeck {
         } else {
             None
         };
+        let system_hud = if layout == ScreenLayout::System {
+            let sys = system.snapshot();
+            let t_st = timer.status();
+            Some(SystemHudModel {
+                active_workspace: sys.active_workspace,
+                occupied_workspaces: sys.occupied_workspaces,
+                cpu_percent: sys.cpu_percent,
+                temp_c: sys.temp_c,
+                mem_used_gib: sys.mem_used_gib,
+                mem_total_gib: sys.mem_total_gib,
+                focus_running: t_st.running,
+                focus_remaining_secs: t_st.remaining_secs,
+                focus_total_secs: t_st.total_secs,
+                nightlight_on: sys.nightlight_on,
+                dnd_on,
+                rgb_style: rgb_style.name().to_string(),
+            })
+        } else {
+            None
+        };
 
         ScreenModel {
             layout,
+            locale,
             page_name,
             page_accent: self.page_accent(theme),
             volume_percent: volume.0,
@@ -472,6 +583,7 @@ impl ManagedDeck {
             dials,
             agents: agent_rows,
             media: media_now,
+            system: system_hud,
         }
     }
 
@@ -482,6 +594,12 @@ impl ManagedDeck {
         fonts: &FontSet,
         agents: &AgentStore,
         media: &MediaService,
+        system: &SystemService,
+        timer: &FocusTimer,
+        live: &TileLiveState,
+        dnd_on: bool,
+        rgb_style: ThemeStyle,
+        locale: Locale,
         volume: (Option<u8>, bool),
         rgb_brightness: u8,
         now: Instant,
@@ -501,7 +619,15 @@ impl ManagedDeck {
             for key_idx in keys_to_draw {
                 let key_cfg = page.and_then(|p| p.keys.iter().find(|k| k.key == key_idx));
                 let bucket_idx = self.bucket_index_for(key_idx);
-                let resolved = resolve_key_tile(key_cfg, page_accent, bucket_idx, agents, theme);
+                let resolved = resolve_key_tile(
+                    key_cfg,
+                    page_accent,
+                    bucket_idx,
+                    agents,
+                    live,
+                    locale,
+                    theme,
+                );
                 let pressed = self
                     .pressed_keys
                     .get(usize::from(key_idx))
@@ -523,8 +649,19 @@ impl ManagedDeck {
         }
 
         if draw_screen && let Some((sw, sh)) = self.screen.size() {
-            let screen_model =
-                self.build_screen_model(theme, agents, media, volume, rgb_brightness, now);
+            let screen_model = self.build_screen_model(
+                theme,
+                agents,
+                media,
+                system,
+                timer,
+                dnd_on,
+                rgb_style,
+                locale,
+                volume,
+                rgb_brightness,
+                now,
+            );
             let pixmap = render_screen(sw, sh, &screen_model, theme, fonts);
             match encode_jpeg(&pixmap, JPEG_QUALITY) {
                 Ok(jpeg) => {
@@ -553,6 +690,11 @@ pub struct Daemon {
     agents: AgentStore,
     agent_alerts: LowAlertTracker,
     media: MediaService,
+    system: SystemService,
+    timer: FocusTimer,
+    notifications: NotificationBridge,
+    locale: Locale,
+    locale_override: Option<Locale>,
 }
 
 impl Daemon {
@@ -649,11 +791,17 @@ impl Daemon {
         let compositor = RgbCompositor::new(&config.rgb, theme);
         let volume = read_system_volume();
         let agent_paths = config.agent_paths();
-        let agent_watch_targets = agent_paths.watch_targets();
+        let mut agent_watch_targets = agent_paths.watch_targets();
+        let mut notifications = NotificationBridge::new(config.notifications_state_dir());
+        notifications.seed();
+        agent_watch_targets.extend(notifications.watch_targets());
         let agents = AgentStore::load(agent_paths);
         let mut agent_alerts = LowAlertTracker::new();
         agent_alerts.seed(&agents, config.agents.low_threshold);
         let media = MediaService::new()?;
+        let system = SystemService::new()?;
+        let locale = config.resolved_locale();
+        let lang_path = Locale::omarchy_language_file();
 
         let mut daemon = Self {
             config_path: config_path.clone(),
@@ -668,7 +816,15 @@ impl Daemon {
             agents,
             agent_alerts,
             media,
+            system,
+            timer: FocusTimer::default(),
+            notifications,
+            locale,
+            locale_override: None,
         };
+        daemon
+            .compositor
+            .set_dial_indicators(daemon.volume.1, daemon.timer.is_running());
 
         // Block SIGINT/SIGTERM/SIGHUP/SIGCHLD so signalfd handles clean shutdown,
         // reloads, and zero-zombie child reaping inside the poll loop.
@@ -687,7 +843,7 @@ impl Daemon {
             .set_nonblocking(true)
             .context("failed to set socket nonblocking")?;
 
-        let mut watcher = FileWatcher::new(&[theme_path, config_path])?;
+        let mut watcher = FileWatcher::new(&[theme_path, config_path, lang_path])?;
         let mut agent_watcher = AgentWatcher::new(&agent_watch_targets)?;
 
         eprintln!(
@@ -744,11 +900,41 @@ impl Daemon {
                 }
             }
 
-            // Sync background media/visualizer worker with whether any screen is on ScreenLayout::Media
+            // Tick built-in Focus Timer & fire celebration pulse on completion
+            let (timer_ticked, timer_done) = self.timer.tick(now);
+            if timer_ticked {
+                for d in &mut self.decks {
+                    d.mark_live_widgets_dirty();
+                }
+            }
+            if timer_done {
+                self.compositor
+                    .set_dial_indicators(self.volume.1, self.timer.is_running());
+                self.trigger_signal(
+                    SignalKind::Success,
+                    Some("Focus Complete".to_string()),
+                    Some("Take a short break".to_string()),
+                    None,
+                    5.0,
+                    false,
+                    false,
+                    now,
+                );
+            }
+
+            // Sync background media/system workers with active screen layouts
             let any_media_screen = self.decks.iter().any(|d| {
                 d.screen.size().is_some() && d.effective_screen_layout() == ScreenLayout::Media
             });
             self.media.set_active(any_media_screen);
+            let any_system_screen = self.decks.iter().any(|d| {
+                d.screen.size().is_some() && d.effective_screen_layout() == ScreenLayout::System
+            });
+            self.system.set_active(any_system_screen);
+
+            let live_tile_state = self.current_tile_live_state();
+            let dnd_on = self.notifications.is_dnd();
+            let rgb_style = self.compositor.style();
 
             // Send keep-alives & flush dirty Stream Decks, detaching any deck on fatal I/O error.
             let mut failed_decks = Vec::new();
@@ -768,6 +954,12 @@ impl Daemon {
                         fonts,
                         &self.agents,
                         &self.media,
+                        &self.system,
+                        &self.timer,
+                        &live_tile_state,
+                        dnd_on,
+                        rgb_style,
+                        self.locale,
                         self.volume,
                         self.compositor.brightness(),
                         now,
@@ -812,17 +1004,19 @@ impl Daemon {
                 watch_ready,
                 agent_watch_ready,
                 media_ready,
+                system_ready,
                 ready_decks,
                 dead_decks,
                 ready_rgb,
                 dead_rgb,
             ) = {
-                let mut pollfds = Vec::with_capacity(5 + deck_fds.len() + rgb_monitors.len());
+                let mut pollfds = Vec::with_capacity(6 + deck_fds.len() + rgb_monitors.len());
                 pollfds.push(PollFd::new(sigfd.as_fd(), PollFlags::POLLIN));
                 pollfds.push(PollFd::new(listener.as_fd(), PollFlags::POLLIN));
                 pollfds.push(PollFd::new(watcher.as_fd(), PollFlags::POLLIN));
                 pollfds.push(PollFd::new(agent_watcher.as_fd(), PollFlags::POLLIN));
                 pollfds.push(PollFd::new(self.media.wakeup_fd(), PollFlags::POLLIN));
+                pollfds.push(PollFd::new(self.system.wakeup_fd(), PollFlags::POLLIN));
 
                 for &(_, fd) in &deck_fds {
                     // SAFETY: owned by `self.decks` which outlives `pollfds`.
@@ -846,8 +1040,9 @@ impl Daemon {
                 let watch_ready = is_readable(&pollfds[2]);
                 let agent_watch_ready = is_readable(&pollfds[3]);
                 let media_ready = is_readable(&pollfds[4]);
+                let system_ready = is_readable(&pollfds[5]);
 
-                let deck_base = 5;
+                let deck_base = 6;
                 let mut ready_decks = Vec::new();
                 let mut dead_decks = Vec::new();
                 for (i, &(idx, _)) in deck_fds.iter().enumerate() {
@@ -877,6 +1072,7 @@ impl Daemon {
                     watch_ready,
                     agent_watch_ready,
                     media_ready,
+                    system_ready,
                     ready_decks,
                     dead_decks,
                     ready_rgb,
@@ -925,9 +1121,31 @@ impl Daemon {
                 eprintln!("keel: reload error: {err:#}");
             }
 
-            // 3b. Omarchy agent usage / live context / fast-mode config changes (inotify)
-            if agent_watch_ready && agent_watcher.drain_events() && self.agents.refresh() {
-                self.on_agents_changed(Instant::now());
+            // 3b. Omarchy agent usage / notifications / live context / fast-mode changes (inotify)
+            if agent_watch_ready && agent_watcher.drain_events() {
+                let now_ev = Instant::now();
+                if self.agents.refresh() {
+                    self.on_agents_changed(now_ev);
+                }
+                let (dnd_changed, signals) =
+                    self.notifications.poll_changes(&self.config.notifications);
+                if dnd_changed {
+                    for d in &mut self.decks {
+                        d.mark_live_widgets_dirty();
+                    }
+                }
+                if let Some(sig) = signals.into_iter().next() {
+                    self.trigger_signal(
+                        sig.kind,
+                        Some(sig.title),
+                        Some(sig.body),
+                        None,
+                        4.0,
+                        !self.config.notifications.rgb_pulses,
+                        !self.config.notifications.oled_toasts,
+                        now_ev,
+                    );
+                }
             }
 
             // 3c. Live Omarchy media status / album art / subtle audio visualizer updates
@@ -937,6 +1155,17 @@ impl Daemon {
                         && d.effective_screen_layout() == ScreenLayout::Media
                     {
                         d.mark_screen_dirty();
+                    }
+                }
+            }
+
+            // 3d. Live System HUD updates (workspaces, CPU, memory, nightlight)
+            if system_ready && self.system.drain_wakeup() {
+                for d in &mut self.decks {
+                    if d.screen.size().is_some()
+                        && d.effective_screen_layout() == ScreenLayout::System
+                    {
+                        d.mark_live_widgets_dirty();
                     }
                 }
             }
@@ -1054,9 +1283,10 @@ impl Daemon {
                 }
             }
             DeckEvent::DialRotated { dial, steps } => {
+                let page_idx = self.decks[deck_idx].active_page;
                 let action = self.decks[deck_idx]
                     .config
-                    .dials
+                    .effective_dials(page_idx)
                     .iter()
                     .find(|d| d.dial == dial)
                     .and_then(|d| d.turn.clone());
@@ -1065,9 +1295,10 @@ impl Daemon {
                 }
             }
             DeckEvent::DialPressed { dial } => {
+                let page_idx = self.decks[deck_idx].active_page;
                 let action = self.decks[deck_idx]
                     .config
-                    .dials
+                    .effective_dials(page_idx)
                     .iter()
                     .find(|d| d.dial == dial)
                     .and_then(|d| d.press.clone());
@@ -1077,7 +1308,7 @@ impl Daemon {
             }
             DeckEvent::DialReleased { .. } => {}
             DeckEvent::TouchTap { x, .. } => {
-                // Map Stream Deck+ touchstrip tap to the corresponding dial column's press action.
+                // Map Stream Deck+ touchstrip tap to the active page's dial column press action.
                 let spec = self.decks[deck_idx].device.spec();
                 if let Some((sw, _)) = spec.screen_size
                     && spec.dial_count > 0
@@ -1085,9 +1316,10 @@ impl Daemon {
                 {
                     let col = ((u32::from(x) * u32::from(spec.dial_count)) / u32::from(sw))
                         .min(u32::from(spec.dial_count - 1)) as u8;
+                    let page_idx = self.decks[deck_idx].active_page;
                     let action = self.decks[deck_idx]
                         .config
-                        .dials
+                        .effective_dials(page_idx)
                         .iter()
                         .find(|d| d.dial == col)
                         .and_then(|d| d.press.clone());
@@ -1116,7 +1348,10 @@ impl Daemon {
         match action {
             ActionConfig::None => {}
             ActionConfig::Exec { command } => spawn_shell(command),
-            ActionConfig::Hyprland { dispatch } => spawn_hyprctl(dispatch),
+            ActionConfig::Hyprland { dispatch } => {
+                spawn_hyprctl(dispatch);
+                self.system.kick();
+            }
             ActionConfig::WorkspaceStep => {
                 let dir = if steps >= 0 {
                     "workspace e+1"
@@ -1124,23 +1359,28 @@ impl Daemon {
                     "workspace e-1"
                 };
                 spawn_hyprctl(dir);
+                self.system.kick();
             }
             ActionConfig::Volume { step } => {
                 adjust_volume(i32::from(*step) * steps);
                 self.volume = read_system_volume();
+                self.compositor
+                    .set_dial_indicators(self.volume.1, self.timer.is_running());
                 for d in &mut self.decks {
-                    d.mark_screen_dirty();
+                    d.mark_live_widgets_dirty();
                 }
             }
             ActionConfig::Mute => {
                 toggle_mute();
                 self.volume = read_system_volume();
+                self.compositor
+                    .set_dial_indicators(self.volume.1, self.timer.is_running());
                 for d in &mut self.decks {
-                    d.mark_screen_dirty();
+                    d.mark_live_widgets_dirty();
                 }
             }
             ActionConfig::Media { command } => {
-                spawn_media(command);
+                spawn_media_step(command, steps);
                 self.media.kick();
             }
             ActionConfig::Key { key } => {
@@ -1260,6 +1500,132 @@ impl Daemon {
             }
             ActionConfig::AgentPanel => spawn_agent_panel(),
             ActionConfig::AgentLaunch { agent } => spawn_agent_launch(agent),
+            ActionConfig::RgbStyle { target } => {
+                let next = self.resolve_rgb_style_target(target);
+                self.compositor.set_style(next);
+                for d in &mut self.decks {
+                    d.mark_live_widgets_dirty();
+                }
+                if self.decks[deck_idx].screen.show_toast(
+                    "RGB Style".to_string(),
+                    next.name().to_ascii_uppercase(),
+                    Duration::from_secs(2),
+                    now,
+                ) {
+                    self.decks[deck_idx].mark_screen_dirty();
+                }
+            }
+            ActionConfig::AgentBucketStep => {
+                self.agents.refresh();
+                self.decks[deck_idx].step_all_usage_buckets(steps, &self.agents);
+            }
+            ActionConfig::FocusTimer { command, minutes } => {
+                match command.trim().to_ascii_lowercase().as_str() {
+                    "reset" => self.timer.reset(*minutes),
+                    "step" => {
+                        let unit = i32::from(minutes.unwrap_or(5));
+                        self.timer.step_minutes(unit * steps);
+                    }
+                    "start" => self.timer.start(*minutes, now),
+                    "pause" => self.timer.pause(),
+                    _ => {
+                        self.timer.toggle(*minutes, now);
+                    }
+                }
+                self.compositor
+                    .set_dial_indicators(self.volume.1, self.timer.is_running());
+                for d in &mut self.decks {
+                    d.mark_live_widgets_dirty();
+                }
+            }
+            ActionConfig::OmarchyToggle { target } => {
+                spawn_omarchy_toggle(target);
+                self.system.kick();
+            }
+            ActionConfig::Signal { kind, title, body } => {
+                if let Some(sk) = SignalKind::parse(kind) {
+                    self.trigger_signal(
+                        sk,
+                        title.clone(),
+                        body.clone(),
+                        None,
+                        3.5,
+                        false,
+                        false,
+                        now,
+                    );
+                }
+            }
+        }
+    }
+
+    fn current_tile_live_state(&self) -> TileLiveState {
+        let sys = self.system.snapshot();
+        TileLiveState {
+            muted: self.volume.1,
+            nightlight_on: sys.nightlight_on,
+            dnd_on: self.notifications.is_dnd(),
+            focus_running: self.timer.is_running(),
+            focus_label: self.timer.formatted_remaining(),
+            rgb_style: self.compositor.style().name().to_string(),
+        }
+    }
+
+    fn resolve_rgb_style_target(&self, target: &str) -> ThemeStyle {
+        match target.trim().to_ascii_lowercase().as_str() {
+            "next" => self.compositor.style().next(),
+            "prev" | "previous" => self.compositor.style().prev(),
+            other => ThemeStyle::parse(other).unwrap_or_else(|| self.compositor.style().next()),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn trigger_signal(
+        &mut self,
+        kind: SignalKind,
+        title: Option<String>,
+        body: Option<String>,
+        device: Option<&str>,
+        duration_secs: f32,
+        no_rgb: bool,
+        no_toast: bool,
+        now: Instant,
+    ) {
+        if !no_rgb {
+            let (pulse_style, cycles, pulse_dur) = match kind {
+                SignalKind::Error => (PulseStyle::Heartbeat, 2.0, 2.2),
+                SignalKind::Attention | SignalKind::Warn => (PulseStyle::Sweep, 2.0, 2.0),
+                SignalKind::Success => (PulseStyle::Ripple, 1.5, 1.8),
+                SignalKind::Info => (PulseStyle::Breathe, 1.0, 1.6),
+            };
+            let led_count = self.keyboard_led_count();
+            let _ = self.compositor.add_pulse(
+                kind.theme_color_name(),
+                pulse_style,
+                None,
+                cycles,
+                pulse_dur,
+                led_count,
+                now,
+            );
+        }
+
+        if !no_toast {
+            let t = title
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| kind.default_title().to_string());
+            let b = body.unwrap_or_default();
+            let dur = Duration::from_secs_f32(duration_secs.clamp(0.5, 60.0));
+            for d in &mut self.decks {
+                if let Some(filter) = device
+                    && d.device.spec().slug != filter
+                {
+                    continue;
+                }
+                if d.screen.show_toast(t.clone(), b.clone(), dur, now) {
+                    d.mark_screen_dirty();
+                }
+            }
         }
     }
 
@@ -1323,6 +1689,9 @@ impl Daemon {
         if let Some(exp) = self.compositor.next_expiry(now) {
             consider(exp);
         }
+        if let Some(t_next) = self.timer.next_tick_in(now) {
+            consider(t_next);
+        }
         for dev in &self.rgb_devices {
             if let Some(until) = dev.yield_until() {
                 consider(until.saturating_duration_since(now));
@@ -1359,14 +1728,35 @@ impl Daemon {
         watcher: &mut FileWatcher,
         agent_watcher: &mut AgentWatcher,
     ) -> Result<()> {
+        let now = Instant::now();
         let cfg = Config::load_or_default(&self.config_path)?;
         self.theme_path = cfg.theme_file();
-        watcher.set_targets(&[self.theme_path.clone(), self.config_path.clone()]);
+        let lang_path = Locale::omarchy_language_file();
+        watcher.set_targets(&[self.theme_path.clone(), self.config_path.clone(), lang_path]);
         let agent_paths = cfg.agent_paths();
-        agent_watcher.set_targets(&agent_paths.watch_targets());
+        let mut agent_watch_targets = agent_paths.watch_targets();
+        self.notifications
+            .set_state_dir(cfg.notifications_state_dir());
+        self.notifications.seed();
+        agent_watch_targets.extend(self.notifications.watch_targets());
+        agent_watcher.set_targets(&agent_watch_targets);
         self.agents = AgentStore::load(agent_paths);
         self.agent_alerts
             .seed(&self.agents, cfg.agents.low_threshold);
+        let next_locale = self
+            .locale_override
+            .unwrap_or_else(|| cfg.resolved_locale());
+        if next_locale != self.locale {
+            eprintln!(
+                "keel: locale updated ({} -> {})",
+                self.locale.code(),
+                next_locale.code()
+            );
+            self.locale = next_locale;
+            for deck in &mut self.decks {
+                deck.dirty.mark_all();
+            }
+        }
         self.compositor.apply_config(&cfg.rgb);
         for deck in &mut self.decks {
             let new_cfg = cfg.deck_config_for(deck.device.spec().slug);
@@ -1381,7 +1771,8 @@ impl Daemon {
                 "keel: Omarchy theme updated (mode={:?}, accent={})",
                 theme.mode, theme.accent
             );
-            self.compositor.set_theme(theme);
+            let led_count = self.keyboard_led_count();
+            self.compositor.set_theme_animated(theme, led_count, now);
             for deck in &mut self.decks {
                 deck.dirty.mark_all();
             }
@@ -1598,12 +1989,200 @@ impl Daemon {
                 }
                 Response::ok_msg(format!("notification sent to {count} display(s)"))
             }
+            Request::RgbStyle { target } => {
+                let next = match target.trim().to_ascii_lowercase().as_str() {
+                    "next" => self.compositor.style().next(),
+                    "prev" | "previous" => self.compositor.style().prev(),
+                    other => match ThemeStyle::parse(other) {
+                        Some(s) => s,
+                        None => {
+                            return Response::err(format!(
+                                "invalid style '{other}' (expected next, prev, palette, gradient, duotone, accent, focus, or aurora)"
+                            ));
+                        }
+                    },
+                };
+                self.compositor.set_style(next);
+                for d in &mut self.decks {
+                    d.mark_live_widgets_dirty();
+                }
+                Response::ok_data(
+                    format!("rgb style={}", next.name()),
+                    serde_json::json!({ "style": next.name() }),
+                )
+            }
+            Request::Signal {
+                kind,
+                title,
+                body,
+                device,
+                duration_secs,
+                no_rgb,
+                no_toast,
+            } => {
+                self.trigger_signal(
+                    kind,
+                    title.clone(),
+                    body.clone(),
+                    device.as_deref(),
+                    duration_secs,
+                    no_rgb,
+                    no_toast,
+                    now,
+                );
+                Response::ok_data(
+                    format!("signal {kind:?} dispatched"),
+                    serde_json::json!({
+                        "signal": kind,
+                        "title": title,
+                        "body": body,
+                        "rgb": !no_rgb,
+                        "toast": !no_toast,
+                    }),
+                )
+            }
+            Request::Timer { action, minutes } => {
+                match action.trim().to_ascii_lowercase().as_str() {
+                    "start" => self.timer.start(minutes, now),
+                    "pause" | "stop" => self.timer.pause(),
+                    "toggle" => {
+                        self.timer.toggle(minutes, now);
+                    }
+                    "reset" => self.timer.reset(minutes),
+                    "status" => {}
+                    other => {
+                        return Response::err(format!(
+                            "unknown timer action '{other}' (expected start | pause | toggle | reset | status)"
+                        ));
+                    }
+                }
+                self.compositor
+                    .set_dial_indicators(self.volume.1, self.timer.is_running());
+                for d in &mut self.decks {
+                    d.mark_live_widgets_dirty();
+                }
+                let st = self.timer.status();
+                let msg = format!(
+                    "timer {} ({})",
+                    if st.running { "running" } else { "paused" },
+                    self.timer.formatted_remaining()
+                );
+                Response::ok_data(msg, serde_json::to_value(st).unwrap_or_default())
+            }
+            Request::Locale { target } => {
+                if let Some(raw) = target {
+                    let trimmed = raw.trim();
+                    if trimmed.eq_ignore_ascii_case("auto") {
+                        self.locale_override = None;
+                        self.locale = self.config.resolved_locale();
+                    } else if let Some(loc) = Locale::parse(trimmed) {
+                        self.locale_override = Some(loc);
+                        self.locale = loc;
+                    } else {
+                        return Response::err(format!(
+                            "unsupported locale '{raw}' (expected auto, en, fr, de, or ja)"
+                        ));
+                    }
+                    for d in &mut self.decks {
+                        d.dirty.mark_all();
+                    }
+                }
+                Response::ok_data(
+                    format!(
+                        "locale={} ({})",
+                        self.locale.code(),
+                        self.locale.native_name()
+                    ),
+                    serde_json::json!({
+                        "locale": self.locale.code(),
+                        "native_name": self.locale.native_name(),
+                        "override": self.locale_override.map(Locale::code),
+                        "omarchy_language_file": Locale::omarchy_language_file(),
+                    }),
+                )
+            }
+            Request::AgentsStatus => {
+                self.agents.refresh();
+                let rows: Vec<serde_json::Value> = self
+                    .agents
+                    .dashboard_snapshots()
+                    .into_iter()
+                    .map(|s| {
+                        serde_json::json!({
+                            "id": s.id,
+                            "name": s.display_name,
+                            "ready": s.ready,
+                            "stale": s.limits_stale,
+                            "status": s.status_text,
+                            "fast_mode": s.fast_mode,
+                            "today_tokens": s.today_tokens,
+                            "today_prompts": s.today_prompts,
+                            "context": s.context.map(|c| serde_json::json!({
+                                "remaining_pct": c.remaining_pct,
+                                "model": c.model,
+                                "used_tokens": c.used_tokens,
+                                "window_size": c.window_size,
+                                "stale": c.stale,
+                            })),
+                            "buckets": s.buckets.into_iter().map(|b| serde_json::json!({
+                                "title": b.title,
+                                "short": b.short_label,
+                                "remaining_pct": b.remaining_pct,
+                                "resets_in": b.resets_in,
+                            })).collect::<Vec<_>>(),
+                        })
+                    })
+                    .collect();
+                let summary = rows
+                    .iter()
+                    .map(|r| {
+                        let name = r["name"].as_str().unwrap_or("?");
+                        let pct = r["buckets"]
+                            .as_array()
+                            .and_then(|a| a.first())
+                            .and_then(|b| b["remaining_pct"].as_u64())
+                            .map_or_else(|| "—".to_string(), |p| format!("{p}%"));
+                        format!("{name}:{pct}")
+                    })
+                    .collect::<Vec<_>>()
+                    .join("  ");
+                Response::ok_data(summary, serde_json::json!({ "agents": rows }))
+            }
+            Request::MediaStatus => {
+                let snap = self.media.snapshot();
+                let msg = if snap.has_media {
+                    format!(
+                        "{}: {} — {} ({})",
+                        snap.source,
+                        snap.title,
+                        snap.artist,
+                        if snap.playing { "playing" } else { "paused" }
+                    )
+                } else {
+                    "no media playing".to_string()
+                };
+                Response::ok_data(
+                    msg,
+                    serde_json::json!({
+                        "has_media": snap.has_media,
+                        "playing": snap.playing,
+                        "source": snap.source,
+                        "title": snap.title,
+                        "artist": snap.artist,
+                        "album": snap.album,
+                        "has_art": snap.art.is_some(),
+                    }),
+                )
+            }
         }
     }
 
     fn build_status(&self) -> DaemonStatus {
         DaemonStatus {
             version: env!("CARGO_PKG_VERSION").to_string(),
+            locale: self.locale.code().to_string(),
+            dnd: self.notifications.is_dnd(),
+            timer: self.timer.status(),
             rgb_mode: self.compositor.mode(),
             theme_style: self.compositor.style(),
             brightness: self.compositor.brightness(),
