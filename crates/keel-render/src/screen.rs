@@ -101,91 +101,42 @@ fn render_tall_screen(
     // Top accent rule
     fill_rounded(&mut pm, 0.0, 0.0, wf, 5.0, 0.0, accent);
 
-    // Top header: Page pill (left) + Date (right)
-    let pad = 26.0;
-    let pill_text = model.page_name.to_uppercase();
-    let pill_w = (measure_text(&fonts.bold, 22.0, &pill_text) + 34.0).max(110.0);
-    fill_rounded(&mut pm, pad, 22.0, pill_w, 40.0, 10.0, accent);
-    draw_centered_text(
-        &mut pm,
-        &fonts.bold,
-        22.0,
-        &pill_text,
-        pad + pill_w * 0.5,
-        49.0,
-        contrast_on(accent),
-    );
-
+    let pad = 24.0;
     let now = Local::now();
-    let date_str = now.format("%a %b %-d").to_string();
-    let date_w = measure_text(&fonts.regular, 22.0, &date_str);
-    draw_text(
-        &mut pm,
-        &fonts.regular,
-        22.0,
-        &date_str,
-        wf - pad - date_w,
-        49.0,
-        muted,
+
+    // Compact dial pills anchored at top-left and top-right directly beneath Galleon's two top dials
+    draw_tall_top_dials(
+        &mut pm, pad, wf, accent, theme.red, panel, fg, muted, model, None, fonts,
     );
 
-    // Center hero: either transient toast notification OR crisp clock + volume bar
+    // Center hero: either transient toast notification OR spacious clock + date
     if let Some((title, body)) = &model.notification {
         draw_tall_toast(
-            &mut pm, pad, wf, accent, panel, fg, muted, title, body, fonts,
+            &mut pm, pad, wf, hf, accent, panel, fg, muted, title, body, fonts,
         );
     } else {
         let time_str = now.format("%H:%M").to_string();
-        draw_centered_text(&mut pm, &fonts.bold, 112.0, &time_str, wf * 0.5, 206.0, fg);
+        draw_centered_text(&mut pm, &fonts.bold, 134.0, &time_str, wf * 0.5, 240.0, fg);
 
-        // Volume bar (if known)
-        if let Some(vol) = model.volume_percent {
-            let bar_w = wf * 0.56;
-            let bar_x = (wf - bar_w) * 0.5;
-            let bar_y = 240.0;
-            let bar_h = 14.0;
-            fill_rounded(&mut pm, bar_x, bar_y, bar_w, bar_h, 7.0, panel);
-            let fill_w = (bar_w * (f32::from(vol.min(100)) / 100.0)).max(bar_h);
-            let bar_color = if model.muted { theme.red } else { accent };
-            if vol > 0 || model.muted {
-                fill_rounded(&mut pm, bar_x, bar_y, fill_w, bar_h, 7.0, bar_color);
-            }
-            let vol_label = if model.muted {
-                "MUTED".to_string()
-            } else {
-                format!("VOL {vol}%")
-            };
-            draw_centered_text(
-                &mut pm,
-                &fonts.regular,
-                19.0,
-                &vol_label,
-                wf * 0.5,
-                bar_y + 38.0,
-                muted,
-            );
-        }
+        let date_str = now.format("%A, %b %-d").to_string();
+        draw_centered_text(
+            &mut pm,
+            &fonts.regular,
+            26.0,
+            &date_str,
+            wf * 0.5,
+            296.0,
+            muted,
+        );
     }
-
-    draw_tall_dials(
-        &mut pm,
-        pad,
-        wf,
-        hf,
-        accent,
-        panel,
-        fg,
-        muted,
-        &model.dials,
-        fonts,
-    );
 
     pm
 }
 
 /// Tall 720×384 AI Agents dashboard (Galleon 100 SD OLED):
-/// 3 provider rows (Claude, Codex, Gemini) with SVG marks, Session/Weekly remaining bars,
-/// reset countdowns, live Context %, Fast Mode badges, and bottom dial hints.
+/// Compact top-left/top-right dial pills directly under the physical dials, center clock,
+/// and 3 spacious provider rows (Claude, Codex, Gemini) with SVG marks, Session/Weekly bars,
+/// reset countdowns, live Context %, and Fast Mode badges.
 fn render_tall_agents_screen(
     width: u16,
     height: u16,
@@ -210,82 +161,72 @@ fn render_tall_agents_screen(
     pm.fill(rgb_to_color(bg));
     fill_rounded(&mut pm, 0.0, 0.0, wf, 5.0, 0.0, accent);
 
-    // Compact top header: AGENTS pill (left) + live HH:MM clock (right)
     let pad = 24.0;
-    let pill_text = model.page_name.to_uppercase();
-    let pill_w = (measure_text(&fonts.bold, 20.0, &pill_text) + 30.0).max(116.0);
-    fill_rounded(&mut pm, pad, 18.0, pill_w, 34.0, 9.0, accent);
-    draw_centered_text(
-        &mut pm,
-        &fonts.bold,
-        20.0,
-        &pill_text,
-        pad + pill_w * 0.5,
-        41.0,
-        contrast_on(accent),
-    );
-
     let now = Local::now();
     let clock_str = now.format("%H:%M · %a %-d").to_string();
-    let clock_w = measure_text(&fonts.regular, 20.0, &clock_str);
-    draw_text(
+
+    // Compact dial pills anchored top-left & top-right under Galleon's dials, subtle clock centered
+    draw_tall_top_dials(
         &mut pm,
-        &fonts.regular,
-        20.0,
-        &clock_str,
-        wf - pad - clock_w,
-        41.0,
+        pad,
+        wf,
+        accent,
+        theme.red,
+        panel,
+        fg,
         muted,
+        model,
+        Some(&clock_str),
+        fonts,
     );
 
     if let Some((title, body)) = &model.notification {
         draw_tall_toast(
-            &mut pm, pad, wf, accent, panel, fg, muted, title, body, fonts,
+            &mut pm, pad, wf, hf, accent, panel, fg, muted, title, body, fonts,
         );
     } else {
         let rows = &model.agents[..model.agents.len().min(3)];
-        let top_y = 64.0;
-        let row_h = 68.0;
-        let gap = 10.0;
+        let top_y = 74.0;
+        let row_h = 88.0;
+        let gap = 12.0;
         let card_w = wf - pad * 2.0;
 
         for (idx, row) in rows.iter().enumerate() {
             let y = top_y + (idx as f32) * (row_h + gap);
-            fill_rounded(&mut pm, pad, y, card_w, row_h, 12.0, panel);
+            fill_rounded(&mut pm, pad, y, card_w, row_h, 14.0, panel);
             let bar_col = row.primary_pct.map_or(row.accent, |p| {
                 threshold_color(p, row.accent, theme.yellow, theme.red)
             });
             fill_rounded(
                 &mut pm,
-                pad + 10.0,
-                y + 12.0,
+                pad + 12.0,
+                y + 14.0,
                 5.0,
-                row_h - 24.0,
+                row_h - 28.0,
                 2.5,
                 bar_col,
             );
 
-            // Logo + Name + optional FAST badge
-            let mut name_x = pad + 26.0;
+            // Logo + Name + optional FAST badge / secondary limit
+            let mut name_x = pad + 28.0;
             if let Some(logo) = &row.logo_svg
-                && draw_svg_box(&mut pm, logo, name_x as i32, (y + 18.0) as i32, 30)
+                && draw_svg_box(&mut pm, logo, name_x as i32, (y + 25.0) as i32, 36)
             {
-                name_x += 40.0;
+                name_x += 48.0;
             }
-            draw_text(&mut pm, &fonts.bold, 22.0, &row.name, name_x, y + 32.0, fg);
+            draw_text(&mut pm, &fonts.bold, 24.0, &row.name, name_x, y + 39.0, fg);
 
-            // Secondary metadata under name (e.g. "WK 95%" or "FAST" or status)
             let mut sub_x = name_x;
             if row.fast_mode == Some(true) {
-                let fast_w = 54.0;
-                fill_rounded(&mut pm, sub_x, y + 40.0, fast_w, 18.0, 9.0, row.accent);
+                let fast_w = 56.0;
+                fill_rounded(&mut pm, sub_x, y + 50.0, fast_w, 20.0, 10.0, row.accent);
                 draw_centered_text(
                     &mut pm,
                     &fonts.bold,
-                    12.0,
+                    12.5,
                     "FAST",
                     sub_x + fast_w * 0.5,
-                    y + 53.0,
+                    y + 64.5,
                     contrast_on(row.accent),
                 );
                 sub_x += fast_w + 8.0;
@@ -295,27 +236,27 @@ fn render_tall_agents_screen(
                 draw_text(
                     &mut pm,
                     &fonts.regular,
-                    15.0,
+                    16.5,
                     &sec_txt,
                     sub_x,
-                    y + 54.0,
+                    y + 66.0,
                     muted,
                 );
             } else if !row.status_text.is_empty() && row.primary_pct.is_some() {
                 draw_text(
                     &mut pm,
                     &fonts.regular,
-                    15.0,
+                    16.5,
                     &row.status_text,
                     sub_x,
-                    y + 54.0,
+                    y + 66.0,
                     muted,
                 );
             }
 
             // Center progress bar + primary percentage
-            let meter_x = pad + 240.0;
-            let meter_w = 270.0;
+            let meter_x = pad + 244.0;
+            let meter_w = 266.0;
             if let Some(pct) = row.primary_pct {
                 let mut hdr = format!("{} {}%", row.primary_label, pct);
                 if let Some(reset) = &row.primary_reset {
@@ -327,22 +268,22 @@ fn render_tall_agents_screen(
                 draw_text(
                     &mut pm,
                     &fonts.bold,
-                    17.0,
+                    19.0,
                     &hdr,
                     meter_x,
-                    y + 29.0,
+                    y + 37.0,
                     if row.stale { theme.yellow } else { fg },
                 );
 
-                let track_y = y + 40.0;
-                let track_h = 12.0;
+                let track_y = y + 51.0;
+                let track_h = 14.0;
                 fill_rounded(
                     &mut pm,
                     meter_x,
                     track_y,
                     meter_w,
                     track_h,
-                    6.0,
+                    7.0,
                     bg.lerp(panel, 0.35),
                 );
                 if pct > 0 {
@@ -353,7 +294,7 @@ fn render_tall_agents_screen(
                         track_y,
                         fill_w.min(meter_w),
                         track_h,
-                        6.0,
+                        7.0,
                         bar_col,
                     );
                 }
@@ -366,26 +307,26 @@ fn render_tall_agents_screen(
                 draw_text(
                     &mut pm,
                     &fonts.regular,
-                    18.0,
+                    19.0,
                     &msg,
                     meter_x,
-                    y + 41.0,
+                    y + 51.0,
                     muted,
                 );
             }
 
-            // Right pill: live CTX % (if available), otherwise compact status
-            let right_w = 124.0;
+            // Right pill: live CTX % (if available), otherwise TODAY tokens or placeholder
+            let right_w = 128.0;
             let right_x = pad + card_w - right_w - 14.0;
-            let right_y = y + 12.0;
-            let right_h = row_h - 24.0;
+            let right_y = y + 14.0;
+            let right_h = row_h - 28.0;
             fill_rounded(
                 &mut pm,
                 right_x,
                 right_y,
                 right_w,
                 right_h,
-                10.0,
+                11.0,
                 bg.lerp(panel, 0.35),
             );
             if let Some(ctx) = row.context_pct {
@@ -393,19 +334,19 @@ fn render_tall_agents_screen(
                 draw_centered_text(
                     &mut pm,
                     &fonts.regular,
-                    12.0,
+                    13.0,
                     "CONTEXT",
                     right_x + right_w * 0.5,
-                    right_y + 16.0,
+                    right_y + 21.0,
                     muted,
                 );
                 draw_centered_text(
                     &mut pm,
                     &fonts.bold,
-                    21.0,
+                    24.0,
                     &format!("{ctx}%"),
                     right_x + right_w * 0.5,
-                    right_y + 38.0,
+                    right_y + 48.0,
                     ctx_col,
                 );
             } else {
@@ -417,68 +358,170 @@ fn render_tall_agents_screen(
                 draw_centered_text(
                     &mut pm,
                     &fonts.regular,
-                    12.0,
+                    13.0,
                     if row.primary_pct.is_some() && !row.status_text.is_empty() {
                         "TODAY"
                     } else {
                         "CONTEXT"
                     },
                     right_x + right_w * 0.5,
-                    right_y + 16.0,
+                    right_y + 21.0,
                     muted,
                 );
                 draw_centered_text(
                     &mut pm,
                     &fonts.bold,
-                    18.0,
+                    20.0,
                     fallback,
                     right_x + right_w * 0.5,
-                    right_y + 38.0,
+                    right_y + 47.0,
                     muted,
                 );
             }
         }
     }
 
-    draw_tall_dials(
-        &mut pm,
-        pad,
-        wf,
-        hf,
-        accent,
-        panel,
-        fg,
-        muted,
-        &model.dials,
-        fonts,
-    );
-
     pm
 }
 
+/// Compact top-left and top-right dial pills anchored directly beneath Galleon 100 SD's
+/// physical rotary dials (Dial 0 left, Dial 1 right), with an optional subtle centered label.
 #[allow(clippy::too_many_arguments)]
-fn draw_tall_toast(
+fn draw_tall_top_dials(
     pm: &mut Pixmap,
     pad: f32,
     wf: f32,
     accent: Rgb,
+    danger: Rgb,
     panel: Rgb,
     fg: Rgb,
     muted: Rgb,
-    title: &str,
-    body: &str,
+    model: &ScreenModel,
+    center_label: Option<&str>,
     fonts: &FontSet,
 ) {
-    fill_rounded(pm, pad, 84.0, wf - pad * 2.0, 194.0, 18.0, panel);
-    stroke_rounded(pm, (pad, 84.0, wf - pad * 2.0, 194.0), 18.0, accent, 2.5);
-    draw_centered_text(pm, &fonts.bold, 38.0, title, wf * 0.5, 162.0, fg);
-    if !body.is_empty() {
-        draw_centered_text(pm, &fonts.regular, 25.0, body, wf * 0.5, 222.0, muted);
+    let pill_y = 18.0;
+    let pill_h = 38.0;
+
+    // Left dial pill (defaults to current Page)
+    let (left_k, left_v, left_accent) = match model.dials.first() {
+        Some(d) => (
+            short_dial_tag(&d.title),
+            d.value.as_str(),
+            d.accent.unwrap_or(accent),
+        ),
+        None => ("PAGE", model.page_name.as_str(), accent),
+    };
+    draw_top_dial_pill(
+        pm,
+        pad,
+        pill_y,
+        pill_h,
+        left_k,
+        left_v,
+        left_accent,
+        panel,
+        fg,
+        muted,
+        false,
+        fonts,
+    );
+
+    // Optional centered clock/date between the two top dial pills
+    if let Some(center) = center_label {
+        draw_centered_text(
+            pm,
+            &fonts.regular,
+            19.0,
+            center,
+            wf * 0.5,
+            pill_y + 25.0,
+            muted,
+        );
+    }
+
+    // Right dial pill (e.g. VOL · 68% or VOL · Muted)
+    if let Some(right) = model.dials.get(1) {
+        let right_k = short_dial_tag(&right.title);
+        let is_muted = right.value.eq_ignore_ascii_case("Muted")
+            || (right.title.eq_ignore_ascii_case("Volume") && model.muted);
+        let right_accent = if is_muted {
+            danger
+        } else {
+            right.accent.unwrap_or(accent)
+        };
+        draw_top_dial_pill(
+            pm,
+            wf - pad,
+            pill_y,
+            pill_h,
+            right_k,
+            &right.value,
+            right_accent,
+            panel,
+            if is_muted { danger } else { fg },
+            muted,
+            true,
+            fonts,
+        );
+    }
+}
+
+fn short_dial_tag(title: &str) -> &str {
+    if title.eq_ignore_ascii_case("Volume") {
+        "VOL"
+    } else if title.eq_ignore_ascii_case("Page") {
+        "PAGE"
+    } else {
+        title
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_tall_dials(
+fn draw_top_dial_pill(
+    pm: &mut Pixmap,
+    anchor_x: f32,
+    y: f32,
+    h: f32,
+    key_label: &str,
+    value_label: &str,
+    accent: Rgb,
+    panel: Rgb,
+    fg: Rgb,
+    muted: Rgb,
+    right_aligned: bool,
+    fonts: &FontSet,
+) {
+    let key_upper = key_label.to_ascii_uppercase();
+    let k_w = measure_text(&fonts.bold, 13.5, &key_upper);
+    let v_w = measure_text(&fonts.bold, 18.5, value_label);
+    let inner_gap = 10.0;
+    let bar_pad = 16.0;
+    let pill_w = (bar_pad + k_w + inner_gap + v_w + 18.0).max(118.0);
+    let x = if right_aligned {
+        anchor_x - pill_w
+    } else {
+        anchor_x
+    };
+
+    fill_rounded(pm, x, y, pill_w, h, 10.0, panel);
+    fill_rounded(pm, x + 8.0, y + 8.0, 4.0, h - 16.0, 2.0, accent);
+
+    let text_x = x + bar_pad + 4.0;
+    draw_text(pm, &fonts.bold, 13.5, &key_upper, text_x, y + 24.0, muted);
+    draw_text(
+        pm,
+        &fonts.bold,
+        18.5,
+        value_label,
+        text_x + k_w + inner_gap,
+        y + 25.5,
+        fg,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_tall_toast(
     pm: &mut Pixmap,
     pad: f32,
     wf: f32,
@@ -487,46 +530,26 @@ fn draw_tall_dials(
     panel: Rgb,
     fg: Rgb,
     muted: Rgb,
-    dials: &[DialHint],
+    title: &str,
+    body: &str,
     fonts: &FontSet,
 ) {
-    if dials.is_empty() {
-        return;
-    }
-    let count = dials.len();
-    let gap = 16.0;
-    let card_w = (wf - pad * 2.0 - gap * (count.saturating_sub(1) as f32)) / count as f32;
-    let card_y = hf - 78.0;
-    let card_h = 60.0;
-    for (i, dial) in dials.iter().enumerate() {
-        let x = pad + (i as f32) * (card_w + gap);
-        let d_accent = dial.accent.unwrap_or(accent);
-        fill_rounded(pm, x, card_y, card_w, card_h, 12.0, panel);
-        fill_rounded(
-            pm,
-            x + 14.0,
-            card_y + 12.0,
-            5.0,
-            card_h - 24.0,
-            2.5,
-            d_accent,
-        );
-        draw_text(
-            pm,
-            &fonts.bold,
-            20.0,
-            &dial.title,
-            x + 30.0,
-            card_y + 29.0,
-            fg,
-        );
-        draw_text(
+    let top_y = 84.0;
+    let box_h = (hf - top_y - 28.0).max(180.0);
+    fill_rounded(pm, pad, top_y, wf - pad * 2.0, box_h, 18.0, panel);
+    stroke_rounded(pm, (pad, top_y, wf - pad * 2.0, box_h), 18.0, accent, 2.5);
+    let mid_y = top_y + box_h * 0.5;
+    if body.is_empty() {
+        draw_centered_text(pm, &fonts.bold, 40.0, title, wf * 0.5, mid_y + 12.0, fg);
+    } else {
+        draw_centered_text(pm, &fonts.bold, 38.0, title, wf * 0.5, mid_y - 12.0, fg);
+        draw_centered_text(
             pm,
             &fonts.regular,
-            17.0,
-            &dial.value,
-            x + 30.0,
-            card_y + 51.0,
+            25.0,
+            body,
+            wf * 0.5,
+            mid_y + 42.0,
             muted,
         );
     }
@@ -637,16 +660,16 @@ fn render_agents_touchstrip(
         let col_accent = row.primary_pct.map_or(row.accent, |p| {
             threshold_color(p, row.accent, theme.yellow, theme.red)
         });
-        fill_rounded(&mut pm, x, 6.0, col_w, hf - 12.0, 10.0, panel);
-        fill_rounded(&mut pm, x + 14.0, 11.0, col_w - 28.0, 4.0, 2.0, col_accent);
+        fill_rounded(&mut pm, x, 4.0, col_w, hf - 8.0, 10.0, panel);
+        fill_rounded(&mut pm, x + 14.0, 9.0, col_w - 28.0, 3.5, 1.75, col_accent);
 
         draw_centered_text(
             &mut pm,
             &fonts.bold,
-            14.0,
+            13.0,
             &row.name.to_uppercase(),
             x + col_w * 0.5,
-            34.0,
+            27.0,
             row.accent,
         );
 
@@ -655,13 +678,13 @@ fn render_agents_touchstrip(
                 Some(r) => format!("{} {pct}% · {r}", row.primary_label),
                 None => format!("{} {pct}%", row.primary_label),
             };
-            draw_centered_text(&mut pm, &fonts.bold, 19.0, &val, x + col_w * 0.5, 61.0, fg);
+            draw_centered_text(&mut pm, &fonts.bold, 17.5, &val, x + col_w * 0.5, 49.0, fg);
             let bar_x = x + 16.0;
             let bar_w = col_w - 32.0;
-            fill_rounded(&mut pm, bar_x, 72.0, bar_w, 8.0, 4.0, bg.lerp(panel, 0.35));
+            fill_rounded(&mut pm, bar_x, 57.0, bar_w, 6.0, 3.0, bg.lerp(panel, 0.35));
             if pct > 0 {
-                let fw = (bar_w * (f32::from(pct.min(100)) / 100.0)).max(8.0);
-                fill_rounded(&mut pm, bar_x, 72.0, fw.min(bar_w), 8.0, 4.0, col_accent);
+                let fw = (bar_w * (f32::from(pct.min(100)) / 100.0)).max(6.0);
+                fill_rounded(&mut pm, bar_x, 57.0, fw.min(bar_w), 6.0, 3.0, col_accent);
             }
         } else {
             let txt = if row.status_text.is_empty() {
@@ -672,16 +695,20 @@ fn render_agents_touchstrip(
             draw_centered_text(
                 &mut pm,
                 &fonts.bold,
-                17.0,
+                16.0,
                 txt,
                 x + col_w * 0.5,
-                64.0,
+                52.0,
                 muted,
             );
         }
+
+        if let Some(dial) = model.dials.get(i) {
+            draw_strip_dial_footer(&mut pm, x, col_w, bg, panel, muted, dial, fonts);
+        }
     }
 
-    // Column 4: active context remaining + fast mode summary
+    // Column 4: active context remaining + fast mode summary + dial 3 footer
     let x = pad + 3.0 * (col_w + gap);
     let active_ctx = model
         .agents
@@ -691,47 +718,99 @@ fn render_agents_touchstrip(
     let ctx_col = active_ctx.map_or(accent, |(_, c)| {
         threshold_color(c, theme.green, theme.yellow, theme.red)
     });
-    fill_rounded(&mut pm, x, 6.0, col_w, hf - 12.0, 10.0, panel);
-    fill_rounded(&mut pm, x + 14.0, 11.0, col_w - 28.0, 4.0, 2.0, ctx_col);
+    fill_rounded(&mut pm, x, 4.0, col_w, hf - 8.0, 10.0, panel);
+    fill_rounded(&mut pm, x + 14.0, 9.0, col_w - 28.0, 3.5, 1.75, ctx_col);
     draw_centered_text(
         &mut pm,
         &fonts.bold,
-        14.0,
+        13.0,
         if any_fast { "CTX · FAST" } else { "CONTEXT" },
         x + col_w * 0.5,
-        34.0,
+        27.0,
         ctx_col,
     );
     if let Some((who, pct)) = active_ctx {
         draw_centered_text(
             &mut pm,
             &fonts.bold,
-            19.0,
+            17.5,
             &format!("{who} {pct}%"),
             x + col_w * 0.5,
-            61.0,
+            49.0,
             fg,
         );
         let bar_x = x + 16.0;
         let bar_w = col_w - 32.0;
-        fill_rounded(&mut pm, bar_x, 72.0, bar_w, 8.0, 4.0, bg.lerp(panel, 0.35));
+        fill_rounded(&mut pm, bar_x, 57.0, bar_w, 6.0, 3.0, bg.lerp(panel, 0.35));
         if pct > 0 {
-            let fw = (bar_w * (f32::from(pct.min(100)) / 100.0)).max(8.0);
-            fill_rounded(&mut pm, bar_x, 72.0, fw.min(bar_w), 8.0, 4.0, ctx_col);
+            let fw = (bar_w * (f32::from(pct.min(100)) / 100.0)).max(6.0);
+            fill_rounded(&mut pm, bar_x, 57.0, fw.min(bar_w), 6.0, 3.0, ctx_col);
         }
     } else {
         draw_centered_text(
             &mut pm,
             &fonts.bold,
-            17.0,
+            16.0,
             "IDLE",
             x + col_w * 0.5,
-            64.0,
+            52.0,
             muted,
         );
     }
+    if let Some(dial) = model.dials.get(3) {
+        draw_strip_dial_footer(&mut pm, x, col_w, bg, panel, muted, dial, fonts);
+    }
 
     pm
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_strip_dial_footer(
+    pm: &mut Pixmap,
+    x: f32,
+    col_w: f32,
+    bg: Rgb,
+    panel: Rgb,
+    muted: Rgb,
+    dial: &DialHint,
+    fonts: &FontSet,
+) {
+    let pill_x = x + 10.0;
+    let pill_w = col_w - 20.0;
+    let pill_y = 69.0;
+    let pill_h = 21.0;
+    fill_rounded(
+        pm,
+        pill_x,
+        pill_y,
+        pill_w,
+        pill_h,
+        6.0,
+        bg.lerp(panel, 0.42),
+    );
+    let label = if dial.value.is_empty()
+        || dial.value.eq_ignore_ascii_case(&dial.title)
+        || dial.value.eq_ignore_ascii_case("Ready")
+    {
+        dial.title.clone()
+    } else {
+        format!("{} · {}", dial.title, dial.value)
+    };
+    let max_w = pill_w - 10.0;
+    let mut size = 12.0;
+    let tw = measure_text(&fonts.regular, size, &label);
+    if tw > max_w && tw > 1.0 {
+        size = (size * max_w / tw).max(9.0);
+    }
+    draw_centered_text(
+        pm,
+        &fonts.regular,
+        size,
+        &label,
+        x + col_w * 0.5,
+        pill_y + 15.0,
+        muted,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]

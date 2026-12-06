@@ -682,6 +682,9 @@ fn read_newest_claude_status(dir: &Path) -> Option<ClaudeLiveStatus> {
 
 fn parse_claude_context_value(val: &serde_json::Value) -> Option<AgentContext> {
     let cw = val.get("context_window")?;
+    let window_size = cw
+        .get("context_window_size")
+        .and_then(serde_json::Value::as_u64);
     let remaining_pct = cw
         .get("remaining_percentage")
         .and_then(serde_json::Value::as_f64)
@@ -689,13 +692,18 @@ fn parse_claude_context_value(val: &serde_json::Value) -> Option<AgentContext> {
             cw.get("used_percentage")
                 .and_then(serde_json::Value::as_f64)
                 .map(|u| 100.0 - u)
+        })
+        .or_else(|| {
+            // Freshly opened Claude session before first turn: context_window_size > 0 and 0 tokens used -> 100% left.
+            let win = window_size?;
+            let total_in = cw
+                .get("total_input_tokens")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            (win > 0 && total_in == 0).then_some(100.0)
         })?
         .round()
         .clamp(0.0, 100.0) as u8;
-
-    let window_size = cw
-        .get("context_window_size")
-        .and_then(serde_json::Value::as_u64);
     let used_tokens = cw.get("current_usage").and_then(|u| {
         let input = u
             .get("input_tokens")

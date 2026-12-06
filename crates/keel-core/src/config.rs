@@ -775,7 +775,9 @@ fn builtin_deck_config(slug: &str) -> DeckConfig {
                 PageConfig {
                     name: "Agents".to_string(),
                     color: Some("#7dcfff".into()),
-                    screen: Some(ScreenLayout::Agents),
+                    // Keep the default 4-dial touch strip on Stream Deck+ so the 4 physical dials
+                    // stay cleanly labeled instead of duplicating the 8 agent keys below.
+                    screen: None,
                     keys: vec![
                         k(
                             0,
@@ -1001,7 +1003,7 @@ fn builtin_deck_config(slug: &str) -> DeckConfig {
                 PageConfig {
                     name: "Agents".to_string(),
                     color: Some("#7dcfff".into()),
-                    screen: Some(ScreenLayout::Agents),
+                    screen: None,
                     keys: vec![
                         k(
                             0,

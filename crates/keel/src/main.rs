@@ -209,6 +209,10 @@ fn handle_preview(mut args: Arguments) -> Result<()> {
                     page.name.clone()
                 } else if d.title.eq_ignore_ascii_case("Volume") {
                     "68%".to_string()
+                } else if d.title.eq_ignore_ascii_case("Space") {
+                    "Prev / Next".to_string()
+                } else if d.title.eq_ignore_ascii_case("RGB") {
+                    format!("{}%", cfg.rgb.brightness)
                 } else {
                     "Ready".to_string()
                 },
