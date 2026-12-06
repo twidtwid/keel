@@ -83,6 +83,7 @@ impl RgbCompositor {
         self.theme = theme;
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn add_pulse(
         &mut self,
         color_spec: &str,
@@ -460,12 +461,16 @@ fn sample_pulse(
             let phase = progress * cycles;
             let cycle_idx = phase.floor() as u32;
             let frac = phase.fract();
-            let head_x = if cycle_idx % 2 == 0 {
+            let head_x = if cycle_idx.is_multiple_of(2) {
                 -0.15 + frac * 1.40
             } else {
                 1.25 - frac * 1.40
             };
-            let dir = if cycle_idx % 2 == 0 { 1.0 } else { -1.0 };
+            let dir = if cycle_idx.is_multiple_of(2) {
+                1.0
+            } else {
+                -1.0
+            };
             let signed = (pos.0 - head_x) * dir;
             let crest = (-(signed / 0.065).powi(2)).exp();
             // Longer luminous tail behind the scanner beam
