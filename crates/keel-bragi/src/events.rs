@@ -73,6 +73,12 @@ pub struct BragiBitmapTracker {
     prev: [u8; 60],
 }
 
+impl Default for BragiBitmapTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl BragiBitmapTracker {
     #[must_use]
     pub fn new() -> Self {

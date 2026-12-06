@@ -110,7 +110,13 @@ fn render_tall_screen(
     // Center hero: either transient toast notification OR crisp clock + volume bar
     if let Some((title, body)) = &model.notification {
         fill_rounded(&mut pm, pad, 84.0, wf - pad * 2.0, 194.0, 18.0, panel);
-        stroke_rounded(&mut pm, pad, 84.0, wf - pad * 2.0, 194.0, 18.0, accent, 2.5);
+        stroke_rounded(
+            &mut pm,
+            (pad, 84.0, wf - pad * 2.0, 194.0),
+            18.0,
+            accent,
+            2.5,
+        );
         draw_centered_text(&mut pm, &fonts.bold, 38.0, title, wf * 0.5, 162.0, fg);
         if !body.is_empty() {
             draw_centered_text(&mut pm, &fonts.regular, 25.0, body, wf * 0.5, 222.0, muted);
@@ -231,7 +237,7 @@ fn render_touchstrip(
 
     if let Some((title, body)) = &model.notification {
         fill_rounded(&mut pm, 8.0, 8.0, wf - 16.0, hf - 16.0, 12.0, panel);
-        stroke_rounded(&mut pm, 8.0, 8.0, wf - 16.0, hf - 16.0, 12.0, accent, 2.0);
+        stroke_rounded(&mut pm, (8.0, 8.0, wf - 16.0, hf - 16.0), 12.0, accent, 2.0);
         draw_centered_text(&mut pm, &fonts.bold, 28.0, title, wf * 0.5, hf * 0.48, fg);
         if !body.is_empty() {
             draw_centered_text(
@@ -366,7 +372,13 @@ fn fill_rounded(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, color: 
     }
 }
 
-fn stroke_rounded(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, color: Rgb, width: f32) {
+fn stroke_rounded(
+    pm: &mut Pixmap,
+    (x, y, w, h): (f32, f32, f32, f32),
+    r: f32,
+    color: Rgb,
+    width: f32,
+) {
     if let Some(path) = rounded_rect(x, y, w, h, r) {
         let mut paint = Paint::default();
         paint.set_color(rgb_to_color(color));

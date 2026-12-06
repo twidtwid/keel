@@ -1,7 +1,9 @@
 use anyhow::{Context, Result};
 use evdev::uinput::VirtualDevice;
 use evdev::{AttributeSet, EventType, InputEvent, KeyCode};
+use nix::sys::signal::SigSet;
 use std::collections::BTreeSet;
+use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 
@@ -9,6 +11,12 @@ use std::sync::{Mutex, OnceLock};
 pub struct VirtualKeypad {
     dev: Option<VirtualDevice>,
     held: BTreeSet<KeyCode>,
+}
+
+impl Default for VirtualKeypad {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl VirtualKeypad {
@@ -190,8 +198,22 @@ pub fn reap_children() {
     }
 }
 
+fn reset_child_signals(cmd: &mut Command) {
+    // SAFETY: `SigSet::empty().thread_set_mask()` invokes only async-signal-safe
+    // POSIX `sigemptyset` + `pthread_sigmask` / `sigprocmask`. `keel` blocks
+    // SIGINT/SIGTERM/SIGHUP/SIGCHLD for its `signalfd` event loop; child processes
+    // (especially `uwsm-app` and GUI apps) must inherit a clean, unblocked signal mask.
+    unsafe {
+        cmd.pre_exec(|| {
+            let _ = SigSet::empty().thread_set_mask();
+            Ok(())
+        });
+    }
+}
+
 fn spawn_detached(mut cmd: Command) {
     reap_children();
+    reset_child_signals(&mut cmd);
     if let Ok(child) = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -280,22 +302,24 @@ pub fn adjust_volume(delta_percent: i32) {
         if delta_percent > 0 { '+' } else { '-' },
         delta_percent.unsigned_abs()
     );
-    let _ = Command::new("omarchy-audio-output-volume")
-        .arg(&arg)
+    let mut cmd = Command::new("omarchy-audio-output-volume");
+    cmd.arg(&arg)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+        .stderr(Stdio::null());
+    reset_child_signals(&mut cmd);
+    let _ = cmd.status();
 }
 
 /// Toggle mute through Omarchy's native helper (debounced + OSD).
 pub fn toggle_mute() {
-    let _ = Command::new("omarchy-audio-output-volume")
-        .arg("mute-toggle")
+    let mut cmd = Command::new("omarchy-audio-output-volume");
+    cmd.arg("mute-toggle")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+        .stderr(Stdio::null());
+    reset_child_signals(&mut cmd);
+    let _ = cmd.status();
 }
 
 /// Read current Omarchy physical output sink volume `(percent, muted)`.
@@ -307,10 +331,10 @@ pub fn read_system_volume() -> (Option<u8>, bool) {
         return res;
     }
     // Fallback to PipeWire default sink if pactl / sink resolver isn't available yet.
-    let Ok(out) = Command::new("wpctl")
-        .args(["get-volume", "@DEFAULT_AUDIO_SINK@"])
-        .output()
-    else {
+    let mut cmd = Command::new("wpctl");
+    cmd.args(["get-volume", "@DEFAULT_AUDIO_SINK@"]);
+    reset_child_signals(&mut cmd);
+    let Ok(out) = cmd.output() else {
         return (None, false);
     };
     if !out.status.success() {
@@ -327,7 +351,9 @@ pub fn read_system_volume() -> (Option<u8>, bool) {
 }
 
 fn resolve_omarchy_audio_sink() -> Option<String> {
-    let out = Command::new("omarchy-audio-output-sink").output().ok()?;
+    let mut cmd = Command::new("omarchy-audio-output-sink");
+    reset_child_signals(&mut cmd);
+    let out = cmd.output().ok()?;
     if !out.status.success() {
         return None;
     }
@@ -336,11 +362,10 @@ fn resolve_omarchy_audio_sink() -> Option<String> {
 }
 
 fn read_pactl_sink_volume(sink: &str) -> Option<(Option<u8>, bool)> {
-    let vol_out = Command::new("pactl")
-        .env("LC_ALL", "C")
-        .args(["get-sink-volume", sink])
-        .output()
-        .ok()?;
+    let mut vol_cmd = Command::new("pactl");
+    vol_cmd.env("LC_ALL", "C").args(["get-sink-volume", sink]);
+    reset_child_signals(&mut vol_cmd);
+    let vol_out = vol_cmd.output().ok()?;
     if !vol_out.status.success() {
         return None;
     }
@@ -348,11 +373,10 @@ fn read_pactl_sink_volume(sink: &str) -> Option<(Option<u8>, bool)> {
     let first_line = vol_text.lines().next().unwrap_or("");
     let pct = parse_pactl_peak_percent(first_line);
 
-    let mute_out = Command::new("pactl")
-        .env("LC_ALL", "C")
-        .args(["get-sink-mute", sink])
-        .output()
-        .ok();
+    let mut mute_cmd = Command::new("pactl");
+    mute_cmd.env("LC_ALL", "C").args(["get-sink-mute", sink]);
+    reset_child_signals(&mut mute_cmd);
+    let mute_out = mute_cmd.output().ok();
     let muted = mute_out
         .filter(|o| o.status.success())
         .is_some_and(|o| String::from_utf8_lossy(&o.stdout).contains("yes"));
