@@ -407,8 +407,9 @@ fn visualizer_worker_loop(
                 }
             }
 
-            for (dst, chunk) in samples.iter_mut().zip(raw_buf.chunks_exact(2)) {
-                let s = i16::from_le_bytes([chunk[0], chunk[1]]);
+            let (pairs, _) = raw_buf.as_chunks::<2>();
+            for (dst, &chunk) in samples.iter_mut().zip(pairs) {
+                let s = i16::from_le_bytes(chunk);
                 *dst = f32::from(s) / 32768.0;
             }
 
@@ -723,7 +724,7 @@ fn prune_art_cache(dir: &Path) {
     if files.len() <= MAX_ART_CACHE_FILES {
         return;
     }
-    files.sort_by(|a, b| b.0.cmp(&a.0));
+    files.sort_by_key(|a| std::cmp::Reverse(a.0));
     for (_, old) in files.into_iter().skip(MAX_ART_CACHE_FILES) {
         let _ = fs::remove_file(old);
     }
