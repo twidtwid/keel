@@ -1158,11 +1158,9 @@ impl Daemon {
                 let meta_changed = meta_seq != self.last_media_meta_seq;
                 self.last_media_meta_seq = meta_seq;
                 for d in &mut self.decks {
-                    if d.screen.size().is_some()
-                        && d.effective_screen_layout() == ScreenLayout::Media
-                    {
-                        d.mark_screen_dirty();
-                    } else if meta_changed && d.has_media_dial() {
+                    let is_media_screen = d.screen.size().is_some()
+                        && d.effective_screen_layout() == ScreenLayout::Media;
+                    if is_media_screen || (meta_changed && d.has_media_dial()) {
                         d.mark_screen_dirty();
                     }
                 }
