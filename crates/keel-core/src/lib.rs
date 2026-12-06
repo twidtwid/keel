@@ -9,6 +9,7 @@ pub use config::{
     RgbMode, ThemeStyle,
 };
 pub use device::{
-    DeckDevice, DeckEvent, DeckSpec, DeviceId, ImageEncoding, RgbDevice, RgbKind, RgbSpec,
+    DeckDevice, DeckEvent, DeckSpec, DeviceId, HostControlState, ImageEncoding, RgbDevice, RgbKind,
+    RgbSpec,
 };
 pub use theme::{OmarchyTheme, ThemeMode};

@@ -75,8 +75,22 @@ pub const fn standard_hid_modifier_bit(bragi_index: u8) -> Option<u8> {
     }
 }
 
+/// Explicit signed correlation state between standard HID (`MI_00`) releases and
+/// Bragi vendor (`MI_02`) all-zeroes release reports.
+///
+/// Guarantees by construction:
+/// - `MI_00` and `MI_02` can never simultaneously be "ahead" of each other.
+/// - Each deferred `MI_02` release carries its own individual 4 ms USB-ordering deadline.
+/// - `StdAhead` timestamps are pruned on every push and match (bounded memory).
+#[derive(Debug)]
+enum ReleaseCorrelation {
+    Balanced,
+    StdAhead { releases: VecDeque<Instant> },
+    BragiAhead { deadlines: VecDeque<Instant> },
+}
+
 /// Pure stateful decoder for 64-byte Corsair Bragi MI_02 key-event reports (`report[3] == 0x02`),
-/// correlated with standard HID NKRO reports from MI_00 (`hidraw10`).
+/// correlated with standard HID NKRO/6KRO reports from MI_00 (`hidraw10`).
 ///
 /// Corsair Bragi v1.5 firmware (e.g. Galleon 100 SD fw 2.3.88) emits single-key pulse reports on
 /// `MI_02`: each physical key press sets only the newly pressed key's bit, and each physical key
@@ -90,9 +104,7 @@ pub struct BragiBitmapTracker {
     prev_std: [u8; 17],
     prev_consumer: [u8; 2],
     suppressed_held: Vec<u8>,
-    recent_std_releases: VecDeque<Instant>,
-    pending_suppressed_releases: usize,
-    pending_release_deadline: Option<Instant>,
+    correlation: ReleaseCorrelation,
 }
 
 impl Default for BragiBitmapTracker {
@@ -109,9 +121,7 @@ impl BragiBitmapTracker {
             prev_std: [0u8; 17],
             prev_consumer: [0u8; 2],
             suppressed_held: Vec::new(),
-            recent_std_releases: VecDeque::new(),
-            pending_suppressed_releases: 0,
-            pending_release_deadline: None,
+            correlation: ReleaseCorrelation::Balanced,
         }
     }
 
@@ -120,9 +130,7 @@ impl BragiBitmapTracker {
         self.prev_std.fill(0);
         self.prev_consumer.fill(0);
         self.suppressed_held.clear();
-        self.recent_std_releases.clear();
-        self.pending_suppressed_releases = 0;
-        self.pending_release_deadline = None;
+        self.correlation = ReleaseCorrelation::Balanced;
     }
 
     /// Feed a raw report read from the standard USB HID keyboard endpoint (`MI_00`, `hidraw10`).
@@ -169,23 +177,31 @@ impl BragiBitmapTracker {
     }
 
     fn record_std_release(&mut self, now: Instant) {
-        if self.pending_suppressed_releases > 0 {
-            // A slightly-early MI_02 all-zeroes report was actually this standard key releasing.
-            self.pending_suppressed_releases -= 1;
-            if self.pending_suppressed_releases == 0 {
-                self.pending_release_deadline = None;
+        match &mut self.correlation {
+            ReleaseCorrelation::BragiAhead { deadlines } => {
+                // A slightly-early MI_02 all-zeroes report was actually this standard key lifting.
+                deadlines.pop_front();
+                if deadlines.is_empty() {
+                    self.correlation = ReleaseCorrelation::Balanced;
+                }
             }
-        } else {
-            self.recent_std_releases.push_back(now);
+            ReleaseCorrelation::Balanced => {
+                let mut releases = VecDeque::with_capacity(4);
+                releases.push_back(now);
+                self.correlation = ReleaseCorrelation::StdAhead { releases };
+            }
+            ReleaseCorrelation::StdAhead { releases } => {
+                prune_std_queue(releases, now);
+                releases.push_back(now);
+            }
         }
     }
 
-    fn prune_std_releases(&mut self, now: Instant) {
-        while let Some(&ts) = self.recent_std_releases.front() {
-            if now.saturating_duration_since(ts) > STD_RELEASE_MATCH_WINDOW {
-                self.recent_std_releases.pop_front();
-            } else {
-                break;
+    fn clamp_bragi_ahead(&mut self) {
+        if let ReleaseCorrelation::BragiAhead { deadlines } = &mut self.correlation {
+            deadlines.truncate(self.suppressed_held.len());
+            if deadlines.is_empty() {
+                self.correlation = ReleaseCorrelation::Balanced;
             }
         }
     }
@@ -214,29 +230,34 @@ impl BragiBitmapTracker {
 
     /// Next deadline at which a deferred suppressed-key release should flush, if any.
     #[must_use]
-    pub const fn next_deadline(&self) -> Option<Instant> {
-        self.pending_release_deadline
+    pub fn next_deadline(&self) -> Option<Instant> {
+        match &self.correlation {
+            ReleaseCorrelation::BragiAhead { deadlines } => deadlines.front().copied(),
+            ReleaseCorrelation::Balanced | ReleaseCorrelation::StdAhead { .. } => None,
+        }
     }
 
-    /// Flush any deferred suppressed-key releases whose grace window has elapsed without a
-    /// matching standard-HID release on `MI_00`.
+    /// Flush any deferred suppressed-key releases whose individual 4 ms grace window has
+    /// elapsed without a matching standard-HID release on `MI_00`.
     pub fn flush_pending_releases(&mut self, now: Instant) -> Vec<BragiKeyEvent> {
-        let Some(deadline) = self.pending_release_deadline else {
-            return Vec::new();
-        };
-        if now < deadline {
-            return Vec::new();
-        }
-        self.pending_release_deadline = None;
-        let count = std::mem::take(&mut self.pending_suppressed_releases);
-        let mut out = Vec::with_capacity(count);
-        for _ in 0..count {
-            if let Some(index) = self.suppressed_held.pop() {
-                out.push(BragiKeyEvent {
-                    index,
-                    pressed: false,
-                });
+        let mut out = Vec::new();
+        let become_balanced = match &mut self.correlation {
+            ReleaseCorrelation::BragiAhead { deadlines } => {
+                while deadlines.front().is_some_and(|&d| now >= d) {
+                    deadlines.pop_front();
+                    if let Some(index) = self.suppressed_held.pop() {
+                        out.push(BragiKeyEvent {
+                            index,
+                            pressed: false,
+                        });
+                    }
+                }
+                deadlines.is_empty()
             }
+            ReleaseCorrelation::Balanced | ReleaseCorrelation::StdAhead { .. } => false,
+        };
+        if become_balanced {
+            self.correlation = ReleaseCorrelation::Balanced;
         }
         out
     }
@@ -286,12 +307,35 @@ impl BragiBitmapTracker {
 
         if !newly_set.is_empty() {
             // Press report (single-key pulse on Galleon 2.3.88, or new key added to cumulative
-            // bitmap). Never release currently held suppressed modifiers on a press report.
+            // bitmap). Never release unrelated held suppressed modifiers on a press report.
             for index in newly_set {
-                if is_remapped(index)
-                    && !self.std_hid_already_has(index)
-                    && !self.suppressed_held.contains(&index)
-                {
+                if !is_remapped(index) || self.std_hid_already_has(index) {
+                    continue;
+                }
+                if self.suppressed_held.contains(&index) {
+                    // Rapid lift + re-press within the 4 ms grace window: consume the pending
+                    // release for this key and emit clean release -> press instead of dropping it.
+                    let consumed = match &mut self.correlation {
+                        ReleaseCorrelation::BragiAhead { deadlines } => {
+                            let popped = deadlines.pop_front().is_some();
+                            if deadlines.is_empty() {
+                                self.correlation = ReleaseCorrelation::Balanced;
+                            }
+                            popped
+                        }
+                        ReleaseCorrelation::Balanced | ReleaseCorrelation::StdAhead { .. } => false,
+                    };
+                    if consumed {
+                        out.push(BragiKeyEvent {
+                            index,
+                            pressed: false,
+                        });
+                        out.push(BragiKeyEvent {
+                            index,
+                            pressed: true,
+                        });
+                    }
+                } else {
                     self.suppressed_held.push(index);
                     out.push(BragiKeyEvent {
                         index,
@@ -314,13 +358,24 @@ impl BragiBitmapTracker {
                     });
                 }
             }
+            self.clamp_bragi_ahead();
             return out;
         }
 
         // All-zeroes release report (Galleon 2.3.88 sends this for EVERY physical key release,
         // and cumulative-bitmap firmware sends it when the final held key lifts).
-        self.prune_std_releases(now);
-        if self.recent_std_releases.pop_front().is_some() {
+        let matched_std = match &mut self.correlation {
+            ReleaseCorrelation::StdAhead { releases } => {
+                prune_std_queue(releases, now);
+                let matched = releases.pop_front().is_some();
+                if releases.is_empty() {
+                    self.correlation = ReleaseCorrelation::Balanced;
+                }
+                matched
+            }
+            ReleaseCorrelation::Balanced | ReleaseCorrelation::BragiAhead { .. } => false,
+        };
+        if matched_std {
             // Matched a standard-HID key release on MI_00 -> suppressed modifier(s) stay down.
             return out;
         }
@@ -334,13 +389,24 @@ impl BragiBitmapTracker {
                         index,
                         pressed: false,
                     });
+                    self.clamp_bragi_ahead();
                 }
             } else {
-                // A standard key is still marked held on MI_00; wait briefly in case MI_02
-                // arrived ~0.5–2 ms ahead of MI_00 on the USB bus.
-                self.pending_suppressed_releases += 1;
-                self.pending_release_deadline
-                    .get_or_insert(now + PENDING_RELEASE_GRACE);
+                // A standard key is still marked held on MI_00; enqueue an individual 4 ms grace
+                // deadline in case MI_02 arrived ~0.5–2 ms ahead of MI_00 on the USB bus.
+                let deadline = now + PENDING_RELEASE_GRACE;
+                match &mut self.correlation {
+                    ReleaseCorrelation::BragiAhead { deadlines } => {
+                        if deadlines.len() < self.suppressed_held.len() {
+                            deadlines.push_back(deadline);
+                        }
+                    }
+                    ReleaseCorrelation::Balanced | ReleaseCorrelation::StdAhead { .. } => {
+                        let mut deadlines = VecDeque::with_capacity(2);
+                        deadlines.push_back(deadline);
+                        self.correlation = ReleaseCorrelation::BragiAhead { deadlines };
+                    }
+                }
             }
         }
 
@@ -473,7 +539,7 @@ impl BragiKeySource {
     }
 
     #[must_use]
-    pub const fn next_deadline(&self) -> Option<Instant> {
+    pub fn next_deadline(&self) -> Option<Instant> {
         self.tracker.next_deadline()
     }
 
@@ -837,5 +903,97 @@ mod tests {
                 pressed: false
             }]
         );
+    }
+
+    #[test]
+    fn rapid_repress_within_grace_window_is_not_swallowed() {
+        let mut tracker = BragiBitmapTracker::new();
+        let t0 = Instant::now();
+
+        // Hold Command + Tab
+        tracker.decode_remapped(&bragi_report(Some(BRAGI_KEY_LEFT_ALT)), is_mac_remap, t0);
+        let t1 = t0 + Duration::from_millis(20);
+        tracker.feed_std_hid_report(&std_report(0, Some((7, 0x08))), t1);
+        tracker.decode_remapped(&bragi_report(Some(0x2b)), is_mac_remap, t1);
+
+        // Lift Command while Tab is still held -> armed 4ms grace
+        let t2 = t1 + Duration::from_millis(20);
+        assert!(
+            tracker
+                .decode_remapped(&bragi_report(None), is_mac_remap, t2)
+                .is_empty()
+        );
+        assert!(tracker.next_deadline().is_some());
+
+        // Re-press Command 2ms later (inside grace window) -> emits release+press and clears deadline!
+        let t3 = t2 + Duration::from_millis(2);
+        assert_eq!(
+            tracker.decode_remapped(&bragi_report(Some(BRAGI_KEY_LEFT_ALT)), is_mac_remap, t3),
+            vec![
+                BragiKeyEvent {
+                    index: BRAGI_KEY_LEFT_ALT,
+                    pressed: false
+                },
+                BragiKeyEvent {
+                    index: BRAGI_KEY_LEFT_ALT,
+                    pressed: true
+                },
+            ]
+        );
+        assert!(tracker.next_deadline().is_none());
+        assert!(
+            tracker
+                .flush_pending_releases(t3 + Duration::from_millis(10))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn staggered_pending_releases_keep_individual_grace_deadlines() {
+        let mut tracker = BragiBitmapTracker::new();
+        let t0 = Instant::now();
+
+        // Hold Command + Option + Tab
+        tracker.decode_remapped(&bragi_report(Some(BRAGI_KEY_LEFT_ALT)), is_mac_remap, t0);
+        tracker.decode_remapped(&bragi_report(Some(BRAGI_KEY_LEFT_META)), is_mac_remap, t0);
+        tracker.feed_std_hid_report(&std_report(0, Some((7, 0x08))), t0);
+        tracker.decode_remapped(&bragi_report(Some(0x2b)), is_mac_remap, t0);
+
+        // Release #1 at t+10ms (deadline t+14ms), Release #2 at t+13ms (deadline t+17ms)
+        let t1 = t0 + Duration::from_millis(10);
+        tracker.decode_remapped(&bragi_report(None), is_mac_remap, t1);
+        let t2 = t0 + Duration::from_millis(13);
+        tracker.decode_remapped(&bragi_report(None), is_mac_remap, t2);
+
+        // At t+14ms, ONLY release #1 flushes; release #2 keeps its full 4ms grace until t+17ms!
+        let t3 = t0 + Duration::from_millis(14);
+        assert_eq!(
+            tracker.flush_pending_releases(t3),
+            vec![BragiKeyEvent {
+                index: BRAGI_KEY_LEFT_META,
+                pressed: false
+            }]
+        );
+        assert_eq!(tracker.next_deadline(), Some(t2 + PENDING_RELEASE_GRACE));
+
+        // Tab lifts at t+15ms -> cancels release #2!
+        let t4 = t0 + Duration::from_millis(15);
+        tracker.feed_std_hid_report(&std_report(0, None), t4);
+        assert!(tracker.next_deadline().is_none());
+        assert!(
+            tracker
+                .flush_pending_releases(t0 + Duration::from_millis(30))
+                .is_empty()
+        );
+    }
+}
+
+fn prune_std_queue(releases: &mut VecDeque<Instant>, now: Instant) {
+    while let Some(&ts) = releases.front() {
+        if now.saturating_duration_since(ts) > STD_RELEASE_MATCH_WINDOW {
+            releases.pop_front();
+        } else {
+            break;
+        }
     }
 }

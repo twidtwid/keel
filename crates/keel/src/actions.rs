@@ -2,22 +2,94 @@ use anyhow::{Context, Result};
 use evdev::uinput::VirtualDevice;
 use evdev::{AttributeSet, AttributeSetRef, Device, EventType, InputEvent, KeyCode};
 use nix::sys::signal::SigSet;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, OnceLock};
-use std::thread;
 use std::time::{Duration, Instant};
+
+const GRAB_WAIT_TIMEOUT: Duration = Duration::from_millis(300);
+const GRAB_RETRY_BACKOFF: Duration = Duration::from_secs(5);
+
+/// Identifies which subsystem owns a held virtual key on `VirtualKeypad`, preventing
+/// one subsystem's teardown (e.g. evdev ungrab or Stream Deck page switch) from
+/// prematurely releasing keys still held by another subsystem.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum KeySource {
+    Evdev,
+    BragiRemap,
+    Deck(u64),
+}
+
+/// Pure per-source held-key reference tracker (testable without `/dev/uinput`).
+#[derive(Debug, Default)]
+struct KeyOwnership {
+    by_source: BTreeMap<KeySource, BTreeSet<KeyCode>>,
+}
+
+impl KeyOwnership {
+    const fn new() -> Self {
+        Self {
+            by_source: BTreeMap::new(),
+        }
+    }
+
+    fn is_held_anywhere(&self, code: KeyCode) -> bool {
+        self.by_source.values().any(|set| set.contains(&code))
+    }
+
+    /// Record press/release for `source`. Returns `Some(pressed)` only when the aggregate
+    /// physical state of `code` across all sources actually transitions (`0->1` or `1->0`).
+    fn set(&mut self, source: KeySource, code: KeyCode, pressed: bool) -> Option<bool> {
+        let was_held = self.is_held_anywhere(code);
+        if pressed {
+            self.by_source.entry(source).or_default().insert(code);
+            if !was_held { Some(true) } else { None }
+        } else {
+            if let Some(set) = self.by_source.get_mut(&source) {
+                set.remove(&code);
+                if set.is_empty() {
+                    self.by_source.remove(&source);
+                }
+            }
+            if was_held && !self.is_held_anywhere(code) {
+                Some(false)
+            } else {
+                None
+            }
+        }
+    }
+
+    /// Release every key owned by `source`, returning only those no longer held by any other source.
+    fn release_source(&mut self, source: KeySource) -> Vec<KeyCode> {
+        let Some(released) = self.by_source.remove(&source) else {
+            return Vec::new();
+        };
+        released
+            .into_iter()
+            .filter(|&code| !self.is_held_anywhere(code))
+            .collect()
+    }
+
+    /// Release all keys across all sources, returning the unique set of codes to emit up.
+    fn release_all(&mut self) -> Vec<KeyCode> {
+        let all: BTreeSet<KeyCode> = std::mem::take(&mut self.by_source)
+            .into_values()
+            .flatten()
+            .collect();
+        all.into_iter().collect()
+    }
+}
 
 /// Virtual `uinput` keyboard / keypad / modifier bridge.
 ///
-/// Registers the full standard keyboard keycode range so both grabbed Galleon evdev
-/// passthrough keys and Bragi `MI_02` bridged modifiers originate from a single
-/// Wayland/Hyprland keyboard device with one unified `xkb_state`.
+/// Registers the full standard keyboard keycode range so grabbed Galleon evdev passthrough
+/// keys, Bragi `MI_02` bridged modifiers, and Stream Deck virtual keys share a single
+/// Wayland/Hyprland keyboard device with unified `xkb_state` and isolated per-source ownership.
 pub struct VirtualKeypad {
     dev: Option<VirtualDevice>,
-    held: BTreeSet<KeyCode>,
+    ownership: KeyOwnership,
 }
 
 impl Default for VirtualKeypad {
@@ -31,7 +103,7 @@ impl VirtualKeypad {
     pub const fn new() -> Self {
         Self {
             dev: None,
-            held: BTreeSet::new(),
+            ownership: KeyOwnership::new(),
         }
     }
 
@@ -69,30 +141,50 @@ impl VirtualKeypad {
         Ok(self.dev.as_mut().expect("initialized above"))
     }
 
-    pub fn emit_key_code(&mut self, code: KeyCode, pressed: bool) -> Result<()> {
-        let dev = self.ensure_open(None)?;
-        let ev = InputEvent::new(EventType::KEY.0, code.0, i32::from(pressed));
-        dev.emit(&[ev])?;
-        if pressed {
-            self.held.insert(code);
-        } else {
-            self.held.remove(&code);
+    pub fn emit_key_code(&mut self, source: KeySource, code: KeyCode, pressed: bool) -> Result<()> {
+        if let Some(edge) = self.ownership.set(source, code, pressed) {
+            let dev = self.ensure_open(None)?;
+            let ev = InputEvent::new(EventType::KEY.0, code.0, i32::from(edge));
+            dev.emit(&[ev])?;
         }
         Ok(())
     }
 
-    pub fn set_key(&mut self, name: &str, pressed: bool) -> Result<()> {
+    pub fn set_key(&mut self, source: KeySource, name: &str, pressed: bool) -> Result<()> {
         let Some(code) = parse_key_code(name) else {
             anyhow::bail!("unsupported virtual key '{name}'");
         };
-        self.emit_key_code(code, pressed)
+        self.emit_key_code(source, code, pressed)
+    }
+
+    /// Emit a momentary press + release for a named key (e.g. dial rotation or touchstrip tap)
+    /// without clobbering keys held by other sources.
+    pub fn tap_key(&mut self, name: &str) -> Result<()> {
+        let Some(code) = parse_key_code(name) else {
+            anyhow::bail!("unsupported virtual key '{name}'");
+        };
+        if !self.ownership.is_held_anywhere(code) {
+            let dev = self.ensure_open(None)?;
+            dev.emit(&[InputEvent::new(EventType::KEY.0, code.0, 1)])?;
+            dev.emit(&[InputEvent::new(EventType::KEY.0, code.0, 0)])?;
+        }
+        Ok(())
+    }
+
+    pub fn release_source(&mut self, source: KeySource) {
+        let to_release = self.ownership.release_source(source);
+        self.emit_releases(to_release);
     }
 
     pub fn release_all(&mut self) {
-        if self.held.is_empty() {
+        let to_release = self.ownership.release_all();
+        self.emit_releases(to_release);
+    }
+
+    fn emit_releases(&mut self, to_release: Vec<KeyCode>) {
+        if to_release.is_empty() {
             return;
         }
-        let to_release: Vec<KeyCode> = std::mem::take(&mut self.held).into_iter().collect();
         if let Some(dev) = self.dev.as_mut() {
             let evs: Vec<InputEvent> = to_release
                 .into_iter()
@@ -103,6 +195,15 @@ impl VirtualKeypad {
     }
 }
 
+/// Non-blocking `EVIOCGRAB` lifecycle state for `EvdevPassthrough`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GrabPhase {
+    Ungrabbed,
+    AwaitingKeysUp { deadline: Instant },
+    Grabbed,
+    Backoff { retry_at: Instant },
+}
+
 /// Exclusive `EVIOCGRAB` passthrough for a Bragi keyboard's standard `evdev` interface.
 ///
 /// Active only while Bragi host mode (`mode 2`) and `[rgb.host_key_remaps]` are both enabled,
@@ -111,7 +212,7 @@ impl VirtualKeypad {
 pub struct EvdevPassthrough {
     name: String,
     dev: Device,
-    grabbed: bool,
+    phase: GrabPhase,
 }
 
 impl EvdevPassthrough {
@@ -135,7 +236,7 @@ impl EvdevPassthrough {
             return Some(Self {
                 name,
                 dev,
-                grabbed: false,
+                phase: GrabPhase::Ungrabbed,
             });
         }
         None
@@ -153,7 +254,26 @@ impl EvdevPassthrough {
 
     #[must_use]
     pub fn is_grabbed(&self) -> bool {
-        self.grabbed
+        self.phase == GrabPhase::Grabbed
+    }
+
+    /// True while the daemon should include `fd()` in `poll()` (either forwarding grabbed events
+    /// or waiting non-blockingly for currently held physical keys to lift before grabbing).
+    #[must_use]
+    pub fn needs_poll(&self) -> bool {
+        matches!(
+            self.phase,
+            GrabPhase::Grabbed | GrabPhase::AwaitingKeysUp { .. }
+        )
+    }
+
+    #[must_use]
+    pub const fn next_deadline(&self) -> Option<Instant> {
+        match self.phase {
+            GrabPhase::AwaitingKeysUp { deadline } => Some(deadline),
+            GrabPhase::Backoff { retry_at } => Some(retry_at),
+            GrabPhase::Ungrabbed | GrabPhase::Grabbed => None,
+        }
     }
 
     #[must_use]
@@ -161,36 +281,68 @@ impl EvdevPassthrough {
         self.dev.supported_keys()
     }
 
-    pub fn set_grabbed(&mut self, want: bool) -> Result<()> {
-        if want == self.grabbed {
-            return Ok(());
-        }
-        if want {
-            // Wait briefly for any currently pressed physical key (e.g. Enter right after
-            // running `keel rgb set theme`) to release before grabbing, preventing stuck keys.
-            let deadline = Instant::now() + Duration::from_millis(300);
-            while Instant::now() < deadline {
-                let any_held = self
-                    .dev
-                    .get_key_state()
-                    .map(|s| s.iter().next().is_some())
-                    .unwrap_or(false);
-                if !any_held {
-                    break;
-                }
-                thread::sleep(Duration::from_millis(15));
+    fn any_physical_key_held(&self) -> bool {
+        self.dev
+            .get_key_state()
+            .map(|s| s.iter().next().is_some())
+            .unwrap_or(false)
+    }
+
+    fn try_grab(&mut self, now: Instant) -> Result<()> {
+        match self.dev.grab() {
+            Ok(()) => {
+                self.phase = GrabPhase::Grabbed;
+                // Drain any stale buffered events from before the grab.
+                let _ = self.read_key_events();
+                Ok(())
             }
-            self.dev
-                .grab()
-                .with_context(|| format!("EVIOCGRAB failed on {}", self.name))?;
-            self.grabbed = true;
-            // Drain any stale buffered events from before the grab.
-            let _ = self.read_key_events();
-        } else {
-            let _ = self.dev.ungrab();
-            self.grabbed = false;
+            Err(err) => {
+                self.phase = GrabPhase::Backoff {
+                    retry_at: now + GRAB_RETRY_BACKOFF,
+                };
+                Err(err).with_context(|| format!("EVIOCGRAB failed on {}", self.name))
+            }
         }
-        Ok(())
+    }
+
+    /// Advance the non-blocking grab state machine toward `want`.
+    /// Returns `Ok(true)` when transitioning out of `Grabbed` so the caller releases
+    /// `KeySource::Evdev` on `VirtualKeypad`.
+    pub fn reconcile_grab(&mut self, want: bool, now: Instant) -> Result<bool> {
+        if !want {
+            let was_grabbed = self.phase == GrabPhase::Grabbed;
+            if was_grabbed {
+                let _ = self.dev.ungrab();
+            }
+            self.phase = GrabPhase::Ungrabbed;
+            return Ok(was_grabbed);
+        }
+
+        match self.phase {
+            GrabPhase::Grabbed => Ok(false),
+            GrabPhase::Backoff { retry_at } if now < retry_at => Ok(false),
+            GrabPhase::Ungrabbed | GrabPhase::Backoff { .. } => {
+                if self.any_physical_key_held() {
+                    // Wait non-blockingly in the main poll loop for held keys (e.g. Enter) to lift.
+                    let _ = self.read_key_events();
+                    self.phase = GrabPhase::AwaitingKeysUp {
+                        deadline: now + GRAB_WAIT_TIMEOUT,
+                    };
+                    Ok(false)
+                } else {
+                    self.try_grab(now)?;
+                    Ok(false)
+                }
+            }
+            GrabPhase::AwaitingKeysUp { deadline } => {
+                // Discard events already delivered to the compositor before grab.
+                let _ = self.read_key_events();
+                if !self.any_physical_key_held() || now >= deadline {
+                    self.try_grab(now)?;
+                }
+                Ok(false)
+            }
+        }
     }
 
     /// Read pending `EV_KEY` press (`1`) and release (`0`) events non-blockingly.
@@ -218,7 +370,9 @@ impl EvdevPassthrough {
 
 impl Drop for EvdevPassthrough {
     fn drop(&mut self) {
-        let _ = self.set_grabbed(false);
+        if self.phase == GrabPhase::Grabbed {
+            let _ = self.dev.ungrab();
+        }
     }
 }
 
@@ -679,5 +833,33 @@ mod tests {
         assert_eq!(parse_key_code("a"), Some(KeyCode::KEY_A));
         assert_eq!(parse_key_code("="), Some(KeyCode::KEY_EQUAL));
         assert_eq!(parse_key_code("f24"), Some(KeyCode::KEY_F24));
+    }
+
+    #[test]
+    fn key_ownership_isolates_sources_and_prevents_cross_source_clobber() {
+        let mut own = KeyOwnership::new();
+        // Deck holds KP7 while Bragi holds LEFTMETA and Evdev also presses KP7
+        assert_eq!(
+            own.set(KeySource::Deck(1), KeyCode::KEY_KP7, true),
+            Some(true)
+        );
+        assert_eq!(
+            own.set(KeySource::BragiRemap, KeyCode::KEY_LEFTMETA, true),
+            Some(true)
+        );
+        assert_eq!(own.set(KeySource::Evdev, KeyCode::KEY_KP7, true), None);
+
+        // Releasing Evdev must NOT release KP7 (still held by Deck(1)) or LEFTMETA (BragiRemap)
+        assert!(own.release_source(KeySource::Evdev).is_empty());
+        assert!(own.is_held_anywhere(KeyCode::KEY_KP7));
+        assert!(own.is_held_anywhere(KeyCode::KEY_LEFTMETA));
+
+        // Releasing Deck(1) releases ONLY KP7, leaving Bragi LEFTMETA untouched
+        assert_eq!(
+            own.release_source(KeySource::Deck(1)),
+            vec![KeyCode::KEY_KP7]
+        );
+        assert!(!own.is_held_anywhere(KeyCode::KEY_KP7));
+        assert!(own.is_held_anywhere(KeyCode::KEY_LEFTMETA));
     }
 }

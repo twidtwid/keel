@@ -4,7 +4,7 @@ use crate::protocol::{
     build_control_report, fill_multi_update_report,
 };
 use anyhow::{Context, Result, bail};
-use keel_core::{DeviceId, Rgb, RgbDevice, RgbKind, RgbSpec};
+use keel_core::{DeviceId, HostControlState, Rgb, RgbDevice, RgbKind, RgbSpec};
 use std::fs::{self, File, OpenOptions};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
@@ -55,6 +55,47 @@ pub const KNOWN_TARGETS: &[LampArrayTarget] = &[LampArrayTarget {
     kind: RgbKind::DialRings,
 }];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LampArrayState {
+    /// Interface not claimed; hardware runs autonomous lighting (other hosts can claim freely).
+    Unclaimed,
+    /// Interface claimed and `LampArrayControlReport(autonomous=false)` active.
+    HostControlled,
+    /// Device unplugged (`ENODEV`/`ESHUTDOWN`); ready for daemon detachment.
+    Disconnected,
+}
+
+/// RAII probe guard that claims a USB interface during `open()` and releases it automatically
+/// on scope exit so `UsbLampArrayDevice` starts politely `Unclaimed`.
+struct ClaimedInterfaceGuard {
+    fd: i32,
+    interface: u32,
+}
+
+impl ClaimedInterfaceGuard {
+    fn claim(fd: i32, interface: u32) -> Result<Self> {
+        claim_interface(fd, interface)?;
+        Ok(Self { fd, interface })
+    }
+}
+
+impl Drop for ClaimedInterfaceGuard {
+    fn drop(&mut self) {
+        let _ = release_interface(self.fd, self.interface);
+    }
+}
+
+fn is_usb_disconnect_err(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
+            matches!(
+                io.raw_os_error(),
+                Some(libc::ENODEV | libc::ESHUTDOWN | libc::ENXIO)
+            )
+        })
+    })
+}
+
 /// Linux `usbdevfs` HID LampArray driver — bypasses `usbhid` (which ignores feature-only
 /// LampArray interfaces) with zero external C library dependencies.
 pub struct UsbLampArrayDevice {
@@ -62,7 +103,7 @@ pub struct UsbLampArrayDevice {
     interface: u32,
     file: File,
     ids: LampArrayReportIds,
-    host_control: bool,
+    state: LampArrayState,
 }
 
 pub fn discover() -> Vec<UsbLampArrayDevice> {
@@ -128,9 +169,9 @@ impl UsbLampArrayDevice {
             })?;
 
         let iface = u32::from(target.interface);
-        claim_interface(file.as_raw_fd(), iface)?;
+        let (ids, attrs) = {
+            let _guard = ClaimedInterfaceGuard::claim(file.as_raw_fd(), iface)?;
 
-        let result = (|| -> Result<(LampArrayReportIds, LampArrayAttributes)> {
             let mut desc_buf = vec![0u8; 4096];
             let n = ctrl_transfer(
                 file.as_raw_fd(),
@@ -154,42 +195,47 @@ impl UsbLampArrayDevice {
             )
             .context("GET_REPORT(LampArrayAttributes) failed")?;
             let attrs = LampArrayAttributes::parse(&attr_buf[..n])?;
-            Ok((ids, attrs))
-        })();
+            (ids, attrs)
+        };
 
-        match result {
-            Ok((ids, attrs)) => Ok(Self {
-                spec: RgbSpec {
-                    id: DeviceId(format!("lamparray:{}", target.slug)),
-                    name: target.name.to_string(),
-                    vid: target.vid,
-                    pid: target.pid,
-                    kind: target.kind,
-                    led_count: usize::from(attrs.lamp_count),
-                    firmware: None,
-                    volatile_only: true,
-                },
-                interface: iface,
-                file,
-                ids,
-                host_control: false,
-            }),
-            Err(err) => {
-                let _ = release_interface(file.as_raw_fd(), iface);
-                Err(err)
-            }
-        }
+        Ok(Self {
+            spec: RgbSpec {
+                id: DeviceId(format!("lamparray:{}", target.slug)),
+                name: target.name.to_string(),
+                vid: target.vid,
+                pid: target.pid,
+                kind: target.kind,
+                led_count: usize::from(attrs.lamp_count),
+                firmware: None,
+                volatile_only: true,
+            },
+            interface: iface,
+            file,
+            ids,
+            state: LampArrayState::Unclaimed,
+        })
     }
 
-    fn set_feature_report(&self, report_id: u8, payload: &mut [u8]) -> Result<()> {
-        let written = ctrl_transfer(
+    fn set_feature_report(&mut self, report_id: u8, payload: &mut [u8]) -> Result<()> {
+        let written = match ctrl_transfer(
             self.file.as_raw_fd(),
             0x21,
             HID_REQ_SET_REPORT,
             HID_REPORT_TYPE_FEATURE | u16::from(report_id),
             self.interface as u16,
             payload,
-        )?;
+        ) {
+            Ok(n) => n,
+            Err(err) => {
+                if is_usb_disconnect_err(&err) {
+                    if self.state == LampArrayState::HostControlled {
+                        let _ = release_interface(self.file.as_raw_fd(), self.interface);
+                    }
+                    self.state = LampArrayState::Disconnected;
+                }
+                return Err(err);
+            }
+        };
         if written != payload.len() {
             bail!(
                 "short SET_REPORT(id=0x{report_id:02x}): sent {written}/{} bytes",
@@ -205,18 +251,37 @@ impl RgbDevice for UsbLampArrayDevice {
         &self.spec
     }
 
-    fn is_acquired(&self) -> bool {
-        self.host_control
+    fn host_state(&self) -> HostControlState {
+        match self.state {
+            LampArrayState::Unclaimed => HostControlState::Onboard,
+            LampArrayState::HostControlled => HostControlState::Live,
+            LampArrayState::Disconnected => HostControlState::Disconnected,
+        }
     }
 
     fn acquire(&mut self) -> Result<()> {
-        if self.host_control {
-            return Ok(());
+        match self.state {
+            LampArrayState::HostControlled => return Ok(()),
+            LampArrayState::Disconnected => bail!("{} disconnected", self.spec.name),
+            LampArrayState::Unclaimed => {}
         }
+
+        if let Err(err) = claim_interface(self.file.as_raw_fd(), self.interface) {
+            if is_usb_disconnect_err(&err) {
+                self.state = LampArrayState::Disconnected;
+            }
+            return Err(err);
+        }
+
         let mut report = build_control_report(self.ids.control, false);
-        self.set_feature_report(self.ids.control, &mut report)
-            .context("failed to enter LampArray host mode")?;
-        self.host_control = true;
+        if let Err(err) = self
+            .set_feature_report(self.ids.control, &mut report)
+            .context("failed to enter LampArray host mode")
+        {
+            let _ = release_interface(self.file.as_raw_fd(), self.interface);
+            return Err(err);
+        }
+        self.state = LampArrayState::HostControlled;
         Ok(())
     }
 
@@ -229,8 +294,10 @@ impl RgbDevice for UsbLampArrayDevice {
                 leds.len()
             );
         }
-        if !self.host_control {
-            self.acquire()?;
+        match self.state {
+            LampArrayState::Disconnected => bail!("{} disconnected", self.spec.name),
+            LampArrayState::Unclaimed => self.acquire()?,
+            LampArrayState::HostControlled => {}
         }
         let total_chunks = leds.len().div_ceil(MAX_LAMPS_PER_MULTI_UPDATE);
         let mut report = [0u8; MULTI_UPDATE_REPORT_SIZE];
@@ -249,20 +316,22 @@ impl RgbDevice for UsbLampArrayDevice {
     }
 
     fn release(&mut self) -> Result<()> {
-        if !self.host_control {
+        if self.state != LampArrayState::HostControlled {
             return Ok(());
         }
         let mut report = build_control_report(self.ids.control, true);
-        self.set_feature_report(self.ids.control, &mut report)?;
-        self.host_control = false;
-        Ok(())
+        let res = self.set_feature_report(self.ids.control, &mut report);
+        let _ = release_interface(self.file.as_raw_fd(), self.interface);
+        if self.state != LampArrayState::Disconnected {
+            self.state = LampArrayState::Unclaimed;
+        }
+        res
     }
 }
 
 impl Drop for UsbLampArrayDevice {
     fn drop(&mut self) {
         let _ = self.release();
-        let _ = release_interface(self.file.as_raw_fd(), self.interface);
     }
 }
 

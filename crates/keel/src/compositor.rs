@@ -45,16 +45,30 @@ impl TimedOverlay {
     }
 }
 
+/// Explicit render scheduling state owned by `RgbCompositor`.
+/// Eliminates manual `rgb_dirty` bookkeeping across callers and avoids 30 fps frame
+/// computation when all RGB devices are yielded or disconnected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RgbRenderState {
+    /// Hardware matches compositor output; no animations are running.
+    Idle,
+    /// Visual state changed; flush immediately on the next event-loop turn.
+    Dirty,
+    /// Animated overlay active and at least one RGB device can accept frames.
+    Animating { next_frame: Instant },
+}
+
 /// Layered RGB compositor:
 ///   1. Base layer (`Theme`, `Solid`, or `Onboard`)
 ///   2. Timed overlays (`FullPulse` with spatial 2D effects, `KeyHighlight`)
 pub struct RgbCompositor {
-    pub mode: RgbMode,
-    pub style: ThemeStyle,
-    pub brightness: u8,
-    pub solid_color: Rgb,
-    pub theme: OmarchyTheme,
+    mode: RgbMode,
+    style: ThemeStyle,
+    brightness: u8,
+    solid_color: Rgb,
+    theme: OmarchyTheme,
     overlays: Vec<TimedOverlay>,
+    render_state: RgbRenderState,
 }
 
 impl RgbCompositor {
@@ -67,7 +81,78 @@ impl RgbCompositor {
             solid_color,
             theme,
             overlays: Vec::new(),
+            render_state: RgbRenderState::Dirty,
         }
+    }
+
+    #[must_use]
+    pub const fn mode(&self) -> RgbMode {
+        self.mode
+    }
+
+    #[must_use]
+    pub const fn style(&self) -> ThemeStyle {
+        self.style
+    }
+
+    #[must_use]
+    pub const fn brightness(&self) -> u8 {
+        self.brightness
+    }
+
+    #[must_use]
+    pub const fn solid_color(&self) -> Rgb {
+        self.solid_color
+    }
+
+    #[must_use]
+    pub const fn theme(&self) -> &OmarchyTheme {
+        &self.theme
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub const fn render_state(&self) -> RgbRenderState {
+        self.render_state
+    }
+
+    #[must_use]
+    pub fn should_flush(&self, now: Instant) -> bool {
+        match self.render_state {
+            RgbRenderState::Idle => false,
+            RgbRenderState::Dirty => true,
+            RgbRenderState::Animating { next_frame } => now >= next_frame,
+        }
+    }
+
+    #[must_use]
+    pub const fn next_frame_at(&self) -> Option<Instant> {
+        match self.render_state {
+            RgbRenderState::Animating { next_frame } => Some(next_frame),
+            RgbRenderState::Idle | RgbRenderState::Dirty => None,
+        }
+    }
+
+    pub fn mark_dirty(&mut self) {
+        self.render_state = RgbRenderState::Dirty;
+    }
+
+    /// Record completion of an RGB flush. Only arms the 30 fps animation timer when an
+    /// animated overlay is active AND at least one RGB device can currently accept frames.
+    pub fn finish_flush(
+        &mut self,
+        started: Instant,
+        frame_interval: Duration,
+        devices_ready: bool,
+    ) {
+        self.render_state = if self.has_animation() && devices_ready {
+            let target = started + frame_interval;
+            RgbRenderState::Animating {
+                next_frame: target.max(Instant::now()),
+            }
+        } else {
+            RgbRenderState::Idle
+        };
     }
 
     pub fn apply_config(&mut self, cfg: &RgbConfig) {
@@ -77,10 +162,75 @@ impl RgbCompositor {
         if let Ok(c) = Rgb::parse_spec(&cfg.color) {
             self.solid_color = c;
         }
+        self.render_state = RgbRenderState::Dirty;
     }
 
     pub fn set_theme(&mut self, theme: OmarchyTheme) {
         self.theme = theme;
+        self.render_state = RgbRenderState::Dirty;
+    }
+
+    pub fn set_mode(&mut self, mode: RgbMode) {
+        self.mode = mode;
+        self.render_state = RgbRenderState::Dirty;
+    }
+
+    pub fn set_solid(&mut self, color: Option<&str>) {
+        if let Some(c) = color
+            && let Ok(rgb) = self.theme.resolve_color(c)
+        {
+            self.solid_color = rgb;
+        }
+        self.mode = RgbMode::Solid;
+        self.render_state = RgbRenderState::Dirty;
+    }
+
+    /// Atomically validate and apply an `RgbSet` request. If any parameter fails validation
+    /// (e.g. invalid color or brightness > 100), zero compositor fields are mutated.
+    /// Returns `Ok(true)` if `brightness` changed.
+    pub fn apply_rgb_set(
+        &mut self,
+        mode: RgbMode,
+        color: Option<&str>,
+        style: Option<ThemeStyle>,
+        brightness: Option<u8>,
+    ) -> Result<bool> {
+        let parsed_color = match color {
+            Some(c) => Some(self.theme.resolve_color(c)?),
+            None => None,
+        };
+        if let Some(b) = brightness
+            && b > 100
+        {
+            bail!("brightness must be 0..=100");
+        }
+
+        let mut brightness_changed = false;
+        if let Some(rgb) = parsed_color {
+            self.solid_color = rgb;
+        }
+        if let Some(s) = style {
+            self.style = s;
+        }
+        if let Some(b) = brightness {
+            brightness_changed = b != self.brightness;
+            self.brightness = b;
+        }
+        self.mode = mode;
+        self.render_state = RgbRenderState::Dirty;
+        Ok(brightness_changed)
+    }
+
+    /// Adjust brightness by `delta`, clamped to `0..=100`. Returns `true` if changed.
+    pub fn adjust_brightness(&mut self, delta: i32) -> bool {
+        let next = (i32::from(self.brightness) + delta).clamp(0, 100) as u8;
+        if next != self.brightness {
+            self.brightness = next;
+            self.render_state = RgbRenderState::Dirty;
+            true
+        } else {
+            false
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -121,6 +271,7 @@ impl RgbCompositor {
                 cycles,
             },
         });
+        self.render_state = RgbRenderState::Dirty;
         Ok(())
     }
 
@@ -153,18 +304,24 @@ impl RgbCompositor {
                 effect,
             },
         });
+        self.render_state = RgbRenderState::Dirty;
         Ok(leds)
     }
 
     pub fn clear_overlays(&mut self) {
         self.overlays.clear();
+        self.render_state = RgbRenderState::Dirty;
     }
 
-    /// Prune expired overlays. Returns `true` if any overlay expired.
+    /// Prune expired overlays. Returns `true` if any overlay expired (marking compositor Dirty).
     pub fn prune_expired(&mut self, now: Instant) -> bool {
         let before = self.overlays.len();
         self.overlays.retain(|o| !o.is_expired(now));
-        self.overlays.len() != before
+        let changed = self.overlays.len() != before;
+        if changed {
+            self.render_state = RgbRenderState::Dirty;
+        }
+        changed
     }
 
     #[must_use]
@@ -639,5 +796,48 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn apply_rgb_set_is_atomic_on_error_and_stops_animating_when_yielded() {
+        let cfg = RgbConfig {
+            mode: RgbMode::Theme,
+            style: ThemeStyle::Palette,
+            brightness: 80,
+            ..RgbConfig::default()
+        };
+        let mut comp = RgbCompositor::new(&cfg, OmarchyTheme::default());
+        let t0 = Instant::now();
+        comp.finish_flush(t0, Duration::from_millis(33), true);
+        assert_eq!(comp.render_state(), RgbRenderState::Idle);
+
+        // Invalid brightness must NOT mutate mode, style, or solid_color, nor mark Dirty.
+        assert!(
+            comp.apply_rgb_set(
+                RgbMode::Solid,
+                Some("#ff0000"),
+                Some(ThemeStyle::Accent),
+                Some(150)
+            )
+            .is_err()
+        );
+        assert_eq!(comp.mode(), RgbMode::Theme);
+        assert_eq!(comp.style(), ThemeStyle::Palette);
+        assert_eq!(comp.brightness(), 80);
+        assert_eq!(comp.render_state(), RgbRenderState::Idle);
+
+        // Animated pulse must stay Idle (not 30fps spinning) when all RGB devices are yielded.
+        comp.add_pulse("green", PulseStyle::Ripple, None, 2.0, 2.0, 146, t0)
+            .unwrap();
+        assert_eq!(comp.render_state(), RgbRenderState::Dirty);
+        comp.finish_flush(t0, Duration::from_millis(33), false);
+        assert_eq!(comp.render_state(), RgbRenderState::Idle);
+
+        // When a device is ready, animation schedules next_frame.
+        comp.finish_flush(t0, Duration::from_millis(33), true);
+        assert!(matches!(
+            comp.render_state(),
+            RgbRenderState::Animating { .. }
+        ));
     }
 }

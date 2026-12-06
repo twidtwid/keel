@@ -16,11 +16,17 @@ pub struct LampArrayReportIds {
     pub control: u8,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReportScope {
+    Empty,
+    ReportIdSeen(u8),
+    UsagePending(u32),
+}
+
 impl LampArrayReportIds {
     pub fn parse_hid_descriptor(desc: &[u8]) -> Result<Self> {
         let mut usage_page: u32 = 0;
-        let mut current_report_id: Option<u8> = None;
-        let mut pending_usage: Option<u32> = None;
+        let mut scope = ReportScope::Empty;
 
         let mut attributes: Option<u8> = None;
         let mut multi_update: Option<u8> = None;
@@ -79,30 +85,33 @@ impl LampArrayReportIds {
                 0x84 => {
                     // Global: Report ID
                     if let Ok(id) = u8::try_from(val) {
-                        current_report_id = Some(id);
-                        if let Some(usage) = pending_usage.take() {
+                        if let ReportScope::UsagePending(usage) = scope {
                             assign(usage, id);
                         }
+                        scope = ReportScope::ReportIdSeen(id);
                     }
                 }
                 0x08 if usage_page == USAGE_PAGE_LIGHTING => {
                     // Local: Usage (supports Report ID appearing either before or after Usage)
-                    if let Some(rid) = current_report_id {
-                        assign(val, rid);
-                    } else if matches!(
-                        val,
-                        USAGE_ATTRIBUTES_REPORT
-                            | USAGE_MULTI_UPDATE_REPORT
-                            | USAGE_RANGE_UPDATE_REPORT
-                            | USAGE_CONTROL_REPORT
-                    ) {
-                        pending_usage = Some(val);
+                    match scope {
+                        ReportScope::ReportIdSeen(rid) => assign(val, rid),
+                        ReportScope::Empty | ReportScope::UsagePending(_)
+                            if matches!(
+                                val,
+                                USAGE_ATTRIBUTES_REPORT
+                                    | USAGE_MULTI_UPDATE_REPORT
+                                    | USAGE_RANGE_UPDATE_REPORT
+                                    | USAGE_CONTROL_REPORT
+                            ) =>
+                        {
+                            scope = ReportScope::UsagePending(val);
+                        }
+                        ReportScope::Empty | ReportScope::UsagePending(_) => {}
                     }
                 }
                 0xc0 => {
-                    // Main: End Collection — clear current Report ID scope for next logical report
-                    current_report_id = None;
-                    pending_usage = None;
+                    // Main: End Collection — reset logical report scope for next collection.
+                    scope = ReportScope::Empty;
                 }
                 _ => {}
             }

@@ -7,7 +7,7 @@ use crate::protocol::{
     set_operating_mode_report, start_session_report, stop_session_report,
 };
 use anyhow::{Context, Result, bail};
-use keel_core::{DeviceId, Rgb, RgbDevice, RgbKind, RgbSpec};
+use keel_core::{DeviceId, HostControlState, Rgb, RgbDevice, RgbKind, RgbSpec};
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -18,15 +18,32 @@ use std::time::{Duration, Instant};
 const REPLY_TIMEOUT: Duration = Duration::from_millis(500);
 const WEB_HUB_YIELD_BACKOFF: Duration = Duration::from_secs(60);
 
+/// Explicit lifecycle state for a Corsair Bragi RGB device.
+///
+/// Half-acquired steps (`AcquireStep`) live strictly inside `acquire()` so invalid
+/// combinations (such as `buffer_open` without a session ID, or `Live` while `Yielded`)
+/// are unrepresentable at rest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BragiState {
+    Onboard,
+    Live { sid: u8 },
+    Yielded { until: Instant },
+    Disconnected,
+}
+
+/// Local rollback progress during `HidrawBragiDevice::acquire()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AcquireStep {
+    SessionOpen { sid: u8 },
+    HostMode { sid: u8 },
+}
+
 pub struct HidrawBragiDevice {
     profile: &'static BragiProfile,
     spec: RgbSpec,
     path: PathBuf,
     file: File,
-    sid: Option<u8>,
-    in_host_mode: bool,
-    buffer_open: bool,
-    yield_until: Option<Instant>,
+    state: BragiState,
 }
 
 /// Discover all connected Corsair Bragi keyboards matching `PROFILES`.
@@ -104,10 +121,7 @@ impl HidrawBragiDevice {
             },
             path,
             file,
-            sid: None,
-            in_host_mode: false,
-            buffer_open: false,
-            yield_until: None,
+            state: BragiState::Onboard,
         };
 
         // Read-only firmware query to confirm protocol health before ever touching host mode.
@@ -122,7 +136,7 @@ impl HidrawBragiDevice {
 
     #[must_use]
     pub fn is_yielded(&self) -> bool {
-        self.yield_until.is_some_and(|until| Instant::now() < until)
+        matches!(self.state, BragiState::Yielded { until } if Instant::now() < until)
     }
 
     fn drain(&mut self) {
@@ -202,8 +216,7 @@ impl HidrawBragiDevice {
         }
     }
 
-    fn write_frame_once(&mut self, leds: &[Rgb]) -> Result<WriteOutcome> {
-        let sid = self.sid.expect("sid set after acquire");
+    fn write_frame_once(&mut self, sid: u8, leds: &[Rgb]) -> Result<WriteOutcome> {
         let reports = encode_frame_reports(self.profile, sid, leds)?;
         for (idx, report) in reports.iter().enumerate() {
             let cmd = if idx == 0 {
@@ -232,10 +245,39 @@ impl HidrawBragiDevice {
     /// Politely yield local host state to another controller (e.g. Corsair Web Hub)
     /// without transmitting disruptive teardown packets over its active session.
     fn set_yield_backoff(&mut self) {
-        self.sid = None;
-        self.in_host_mode = false;
-        self.buffer_open = false;
-        self.yield_until = Some(Instant::now() + WEB_HUB_YIELD_BACKOFF);
+        self.state = BragiState::Yielded {
+            until: Instant::now() + WEB_HUB_YIELD_BACKOFF,
+        };
+    }
+
+    /// Roll back a partially completed `acquire()` sequence unless we yielded to another host.
+    fn rollback_acquire(&mut self, step: AcquireStep) {
+        if matches!(self.state, BragiState::Yielded { .. }) {
+            return;
+        }
+        match step {
+            AcquireStep::SessionOpen { sid } => {
+                let stop = stop_session_report(self.profile.packet_size, sid);
+                let _ = self.xfer_reply(&stop, CMD_SESSION);
+            }
+            AcquireStep::HostMode { sid } => {
+                let mode = set_operating_mode_report(
+                    self.profile.packet_size,
+                    sid,
+                    OperatingMode::Onboard,
+                );
+                if matches!(
+                    self.xfer_reply(&mode, CMD_WRITE_PROPERTY),
+                    Ok((ReplyMatch::Unsolicited(_), _))
+                ) {
+                    self.set_yield_backoff();
+                    return;
+                }
+                let stop = stop_session_report(self.profile.packet_size, sid);
+                let _ = self.xfer_reply(&stop, CMD_SESSION);
+            }
+        }
+        self.state = BragiState::Onboard;
     }
 }
 
@@ -250,19 +292,38 @@ impl RgbDevice for HidrawBragiDevice {
         &self.spec
     }
 
-    fn is_acquired(&self) -> bool {
-        self.sid.is_some() && self.in_host_mode && self.buffer_open
+    fn host_state(&self) -> HostControlState {
+        match self.state {
+            BragiState::Onboard => HostControlState::Onboard,
+            BragiState::Live { .. } => HostControlState::Live,
+            BragiState::Yielded { until } => HostControlState::Yielded { until },
+            BragiState::Disconnected => HostControlState::Disconnected,
+        }
+    }
+
+    fn poll_yield_expired(&mut self, now: Instant) -> bool {
+        if let BragiState::Yielded { until } = self.state
+            && now >= until
+        {
+            self.state = BragiState::Onboard;
+            return true;
+        }
+        false
     }
 
     fn acquire(&mut self) -> Result<()> {
-        if self.is_acquired() {
-            return Ok(());
-        }
-        if self.is_yielded() {
-            bail!(
-                "{} is yielded to another host (e.g. Corsair Web Hub)",
-                self.spec.name
-            );
+        match self.state {
+            BragiState::Live { .. } => return Ok(()),
+            BragiState::Disconnected => bail!("{} disconnected", self.spec.name),
+            BragiState::Yielded { until } if Instant::now() < until => {
+                bail!(
+                    "{} is yielded to another host (e.g. Corsair Web Hub)",
+                    self.spec.name
+                );
+            }
+            BragiState::Yielded { .. } | BragiState::Onboard => {
+                self.state = BragiState::Onboard;
+            }
         }
 
         self.drain();
@@ -273,47 +334,51 @@ impl RgbDevice for HidrawBragiDevice {
         let reply = self.xfer(&start, CMD_SESSION)?;
         let sid = parse_session_id(&reply)
             .ok_or_else(|| anyhow::anyhow!("Bragi session start returned no session ID"))?;
-        self.sid = Some(sid);
+        let step = AcquireStep::SessionOpen { sid };
 
         let mode =
             set_operating_mode_report(self.profile.packet_size, sid, OperatingMode::HostControlled);
         if let Err(err) = self.xfer(&mode, CMD_WRITE_PROPERTY) {
-            if !self.is_yielded() {
-                let _ = self.release();
-            }
+            self.rollback_acquire(step);
             return Err(err);
         }
-        self.in_host_mode = true;
+        let step = AcquireStep::HostMode { sid };
 
         let open = open_live_file_report(self.profile.packet_size, sid, self.profile.live_file_id);
         if let Err(err) = self.xfer(&open, CMD_OPEN_FILE) {
-            if !self.is_yielded() {
-                let _ = self.release();
-            }
+            self.rollback_acquire(step);
             return Err(err);
         }
-        self.buffer_open = true;
-        self.yield_until = None;
+
+        self.state = BragiState::Live { sid };
         Ok(())
     }
 
     fn write_frame(&mut self, leds: &[Rgb]) -> Result<()> {
-        if self.is_yielded() {
-            return Ok(());
-        }
-        if !self.is_acquired() {
-            self.acquire()?;
-        }
-        match self.write_frame_once(leds)? {
+        let sid = match self.state {
+            BragiState::Disconnected => bail!("{} disconnected", self.spec.name),
+            BragiState::Yielded { until } if Instant::now() < until => return Ok(()),
+            BragiState::Yielded { .. } | BragiState::Onboard => {
+                self.acquire()?;
+                let BragiState::Live { sid } = self.state else {
+                    return Ok(());
+                };
+                sid
+            }
+            BragiState::Live { sid } => sid,
+        };
+
+        match self.write_frame_once(sid, leds)? {
             WriteOutcome::Ok | WriteOutcome::Yielded => Ok(()),
             WriteOutcome::SessionExpired => {
                 // Bragi v1.5 expires idle sessions after ~60 s; transparently re-acquire
                 // a fresh session and retry the frame once.
-                self.sid = None;
-                self.in_host_mode = false;
-                self.buffer_open = false;
+                self.state = BragiState::Onboard;
                 self.acquire()?;
-                match self.write_frame_once(leds)? {
+                let BragiState::Live { sid } = self.state else {
+                    return Ok(());
+                };
+                match self.write_frame_once(sid, leds)? {
                     WriteOutcome::Ok | WriteOutcome::Yielded => Ok(()),
                     WriteOutcome::SessionExpired => {
                         bail!("Bragi session expired immediately after re-acquire");
@@ -324,50 +389,84 @@ impl RgbDevice for HidrawBragiDevice {
     }
 
     fn release(&mut self) -> Result<()> {
-        let Some(mut sid) = self.sid.take() else {
-            self.in_host_mode = false;
-            self.buffer_open = false;
+        let BragiState::Live { mut sid } = self.state else {
             return Ok(());
         };
 
-        // If our idle session already expired, open a fresh session so we can cleanly
-        // unbind buffer 0 and restore onboard hardware mode (mode 1).
-        if self.buffer_open {
-            let close = close_buffer_report(self.profile.packet_size, sid);
-            if matches!(
-                self.xfer_reply(&close, CMD_CLOSE_BUFFER),
-                Ok((ReplyMatch::Error(STATUS_SESSION_EXPIRED), _))
-            ) {
+        // 1. Unbind live LED buffer 0; short-circuit politely if Corsair Web Hub took over.
+        let close = close_buffer_report(self.profile.packet_size, sid);
+        match self.xfer_reply(&close, CMD_CLOSE_BUFFER) {
+            Ok((ReplyMatch::Unsolicited(_), _)) => {
+                self.set_yield_backoff();
+                return Ok(());
+            }
+            Ok((ReplyMatch::Error(STATUS_SESSION_EXPIRED), _)) => {
                 let mut rand4 = [0u8; 4];
                 if getrandom::fill(&mut rand4).is_ok() {
                     let start = start_session_report(self.profile.packet_size, rand4);
-                    if let Ok(reply) = self.xfer(&start, CMD_SESSION)
-                        && let Some(new_sid) = parse_session_id(&reply)
-                    {
-                        sid = new_sid;
-                        let close2 = close_buffer_report(self.profile.packet_size, sid);
-                        let _ = self.xfer_reply(&close2, CMD_CLOSE_BUFFER);
+                    match self.xfer_reply(&start, CMD_SESSION) {
+                        Ok((ReplyMatch::Unsolicited(_), _)) => {
+                            self.set_yield_backoff();
+                            return Ok(());
+                        }
+                        Ok((ReplyMatch::Ok, reply)) => {
+                            if let Some(new_sid) = parse_session_id(&reply) {
+                                sid = new_sid;
+                                let close2 = close_buffer_report(self.profile.packet_size, sid);
+                                if matches!(
+                                    self.xfer_reply(&close2, CMD_CLOSE_BUFFER),
+                                    Ok((ReplyMatch::Unsolicited(_), _))
+                                ) {
+                                    self.set_yield_backoff();
+                                    return Ok(());
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
-            self.buffer_open = false;
+            _ => {}
         }
 
+        // 2. Restore onboard hardware lighting (mode 1); never send STOP_SESSION if Web Hub replied.
         let mut first_err: Option<anyhow::Error> = None;
-        if self.in_host_mode {
-            let mode =
-                set_operating_mode_report(self.profile.packet_size, sid, OperatingMode::Onboard);
-            if let Err(err) = self.xfer(&mode, CMD_WRITE_PROPERTY) {
+        let mode = set_operating_mode_report(self.profile.packet_size, sid, OperatingMode::Onboard);
+        match self.xfer_reply(&mode, CMD_WRITE_PROPERTY) {
+            Ok((ReplyMatch::Ok, _)) => {}
+            Ok((ReplyMatch::Unsolicited(_), _)) => {
+                self.set_yield_backoff();
+                return Ok(());
+            }
+            Ok((ReplyMatch::Error(status), _)) => {
+                first_err.get_or_insert_with(|| {
+                    anyhow::anyhow!("Bragi restore onboard mode failed (status 0x{status:02x})")
+                });
+            }
+            Err(err) => {
                 first_err.get_or_insert(err);
             }
-            self.in_host_mode = false;
         }
 
+        // 3. Close our Bragi session cleanly.
         let stop = stop_session_report(self.profile.packet_size, sid);
-        if let Err(err) = self.xfer(&stop, CMD_SESSION) {
-            first_err.get_or_insert(err);
+        match self.xfer_reply(&stop, CMD_SESSION) {
+            Ok((ReplyMatch::Ok, _)) => {}
+            Ok((ReplyMatch::Unsolicited(_), _)) => {
+                self.set_yield_backoff();
+                return Ok(());
+            }
+            Ok((ReplyMatch::Error(status), _)) => {
+                first_err.get_or_insert_with(|| {
+                    anyhow::anyhow!("Bragi stop session failed (status 0x{status:02x})")
+                });
+            }
+            Err(err) => {
+                first_err.get_or_insert(err);
+            }
         }
 
+        self.state = BragiState::Onboard;
         match first_err {
             Some(err) => Err(err),
             None => Ok(()),
@@ -375,15 +474,14 @@ impl RgbDevice for HidrawBragiDevice {
     }
 
     fn monitor_fd(&self) -> Option<RawFd> {
-        if self.is_acquired() {
-            Some(self.file.as_raw_fd())
-        } else {
-            None
+        match self.state {
+            BragiState::Live { .. } => Some(self.file.as_raw_fd()),
+            BragiState::Onboard | BragiState::Yielded { .. } | BragiState::Disconnected => None,
         }
     }
 
     fn check_yield(&mut self) -> Result<bool> {
-        if !self.is_acquired() {
+        if !matches!(self.state, BragiState::Live { .. }) {
             return Ok(false);
         }
         let mut fds = [PollFd::new(self.file.as_fd(), PollFlags::POLLIN)];
@@ -392,9 +490,7 @@ impl RgbDevice for HidrawBragiDevice {
             if revents.intersects(PollFlags::POLLHUP | PollFlags::POLLERR | PollFlags::POLLNVAL)
                 && !revents.contains(PollFlags::POLLIN)
             {
-                self.sid = None;
-                self.in_host_mode = false;
-                self.buffer_open = false;
+                self.state = BragiState::Disconnected;
                 bail!("{} disconnected", self.spec.name);
             }
             if revents.contains(PollFlags::POLLIN) {
@@ -404,10 +500,6 @@ impl RgbDevice for HidrawBragiDevice {
             }
         }
         Ok(false)
-    }
-
-    fn yield_until(&self) -> Option<Instant> {
-        self.yield_until.filter(|&until| Instant::now() < until)
     }
 }
 

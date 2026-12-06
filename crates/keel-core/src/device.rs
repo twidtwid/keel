@@ -27,6 +27,19 @@ pub struct RgbSpec {
     pub volatile_only: bool,
 }
 
+/// Explicit host-control lifecycle state shared by all `RgbDevice` drivers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostControlState {
+    /// Device is running its onboard / autonomous hardware lighting.
+    Onboard,
+    /// Host holds volatile live lighting control.
+    Live,
+    /// Politely yielded to another host (e.g. Corsair Web Hub) until `until`.
+    Yielded { until: Instant },
+    /// Device disconnected (e.g. `ENODEV` / `POLLHUP`) and should be detached.
+    Disconnected,
+}
+
 /// Hardware-agnostic interface for addressable RGB devices (Corsair Bragi keyboards,
 /// HID LampArray dial rings, future peripherals).
 ///
@@ -34,7 +47,24 @@ pub struct RgbSpec {
 /// persistent profiles, and must restore autonomous/onboard lighting on `release` and `Drop`.
 pub trait RgbDevice {
     fn spec(&self) -> &RgbSpec;
-    fn is_acquired(&self) -> bool;
+    fn host_state(&self) -> HostControlState;
+
+    fn is_acquired(&self) -> bool {
+        matches!(self.host_state(), HostControlState::Live)
+    }
+
+    fn is_disconnected(&self) -> bool {
+        matches!(self.host_state(), HostControlState::Disconnected)
+    }
+
+    /// Returns `true` if the device is ready to accept frames at `now` (not yielded or detached).
+    fn can_accept_frames(&self, now: Instant) -> bool {
+        match self.host_state() {
+            HostControlState::Onboard | HostControlState::Live => true,
+            HostControlState::Yielded { until } => now >= until,
+            HostControlState::Disconnected => false,
+        }
+    }
 
     /// Enter volatile host-controlled lighting mode.
     fn acquire(&mut self) -> Result<()>;
@@ -59,7 +89,16 @@ pub trait RgbDevice {
 
     /// Optional deadline when a yielded device is ready to re-acquire host control.
     fn yield_until(&self) -> Option<Instant> {
-        None
+        match self.host_state() {
+            HostControlState::Yielded { until } => Some(until),
+            _ => None,
+        }
+    }
+
+    /// Transition `Yielded { until } -> Onboard` once `now >= until`. Returns `true` when
+    /// a yield backoff expired so the daemon can re-sync this device independently.
+    fn poll_yield_expired(&mut self, _now: Instant) -> bool {
+        false
     }
 }
 
