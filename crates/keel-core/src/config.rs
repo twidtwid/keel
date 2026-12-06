@@ -87,6 +87,7 @@ pub enum ScreenLayout {
     #[default]
     Default,
     Agents,
+    Media,
 }
 
 /// Action executed when a Stream Deck key is pressed or a dial is turned/pressed.
@@ -355,7 +356,7 @@ fn builtin_deck_config(slug: &str) -> DeckConfig {
                 PageConfig {
                     name: "Media".to_string(),
                     color: None,
-                    screen: None,
+                    screen: Some(ScreenLayout::Media),
                     keys: vec![
                         k(
                             0,
@@ -540,7 +541,7 @@ fn builtin_deck_config(slug: &str) -> DeckConfig {
                 PageConfig {
                     name: "Apps".to_string(),
                     color: Some("#449dab".into()),
-                    screen: None,
+                    screen: Some(ScreenLayout::Default),
                     keys: vec![
                         k(
                             0,
@@ -645,7 +646,7 @@ fn builtin_deck_config(slug: &str) -> DeckConfig {
                 PageConfig {
                     name: "Numpad".to_string(),
                     color: Some("#9ece6a".into()),
-                    screen: None,
+                    screen: Some(ScreenLayout::Default),
                     keys: vec![
                         k(0, "7", None, ActionConfig::Key { key: "kp7".into() }),
                         k(1, "8", None, ActionConfig::Key { key: "kp8".into() }),
@@ -839,7 +840,7 @@ fn builtin_deck_config(slug: &str) -> DeckConfig {
                 PageConfig {
                     name: "Apps".to_string(),
                     color: Some("#449dab".into()),
-                    screen: None,
+                    screen: Some(ScreenLayout::Default),
                     keys: vec![
                         k(
                             0,

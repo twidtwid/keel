@@ -3,11 +3,12 @@ mod agents_ui;
 mod compositor;
 mod daemon;
 mod ipc;
+mod media;
 mod watcher;
 
 use anyhow::{Context, Result, bail};
 use ipc::{KeyEffect, PulseStyle, Request, Response};
-use keel_core::{AgentStore, Config, OmarchyTheme, RgbMode, ThemeStyle};
+use keel_core::{AgentStore, Config, OmarchyTheme, RgbMode, ScreenLayout, ThemeStyle};
 use keel_render::{DialHint, FontSet, ScreenModel, encode_png, render_deck_preview};
 use keel_streamdeck::ALL_DECKS;
 use pico_args::Arguments;
@@ -200,6 +201,11 @@ fn handle_preview(mut args: Arguments) -> Result<()> {
         muted: false,
         notification: None,
         agents: agents_ui::build_dashboard_rows(&agents, &theme),
+        media: if layout == ScreenLayout::Media {
+            media::fetch_live_preview_media()
+        } else {
+            None
+        },
         dials: deck_cfg
             .dials
             .iter()

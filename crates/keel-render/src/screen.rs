@@ -1,12 +1,14 @@
 use crate::draw::{
-    ThemeSurface, contrast_on, draw_svg_box, fill_rounded, rgb_to_color, stroke_rounded,
+    ThemeSurface, contrast_on, draw_svg_box, fill_rounded, rgb_to_color, rounded_rect,
+    stroke_rounded,
 };
 use crate::font::{FontSet, draw_centered_text, draw_text, measure_text};
 use crate::tile::{KeyTileModel, render_key_tile};
 use chrono::Local;
 use keel_core::{DeckSpec, OmarchyTheme, Rgb, ScreenLayout, threshold_color};
 use std::path::PathBuf;
-use tiny_skia::{Pixmap, Transform};
+use std::sync::Arc;
+use tiny_skia::{FillRule, FilterQuality, Mask, Pixmap, PixmapPaint, Transform};
 
 #[derive(Debug, Clone)]
 pub struct DialHint {
@@ -32,6 +34,52 @@ pub struct AgentDashboardRow {
     pub stale: bool,
 }
 
+/// Decoded album artwork ready for fast rounded-corner compositing on LCD screens.
+#[derive(Clone)]
+pub struct AlbumArt {
+    pixmap: Arc<Pixmap>,
+    pub accent: Option<Rgb>,
+}
+
+impl std::fmt::Debug for AlbumArt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AlbumArt")
+            .field("width", &self.pixmap.width())
+            .field("height", &self.pixmap.height())
+            .field("accent", &self.accent)
+            .finish()
+    }
+}
+
+impl AlbumArt {
+    /// Decode PNG bytes into a reusable premultiplied RGBA `Pixmap` and extract a vibrant accent color.
+    #[must_use]
+    pub fn from_png_bytes(bytes: &[u8]) -> Option<Self> {
+        let pm = Pixmap::decode_png(bytes).ok()?;
+        if pm.width() == 0 || pm.height() == 0 {
+            return None;
+        }
+        let accent = extract_vibrant_accent(&pm);
+        Some(Self {
+            pixmap: Arc::new(pm),
+            accent,
+        })
+    }
+}
+
+/// Live media metadata + subtle spectrum levels displayed on `ScreenLayout::Media`.
+#[derive(Debug, Clone, Default)]
+pub struct MediaNowPlaying {
+    pub has_media: bool,
+    pub playing: bool,
+    pub source: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub art: Option<AlbumArt>,
+    pub levels: Vec<f32>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ScreenModel {
     pub layout: ScreenLayout,
@@ -42,6 +90,7 @@ pub struct ScreenModel {
     pub notification: Option<(String, String)>,
     pub dials: Vec<DialHint>,
     pub agents: Vec<AgentDashboardRow>,
+    pub media: Option<MediaNowPlaying>,
 }
 
 /// Returns `true` if a screen of `(width, height)` uses the tall layout with a live clock
@@ -66,10 +115,13 @@ pub fn render_screen(
         match model.layout {
             ScreenLayout::Default => render_tall_screen(width, height, model, theme, fonts),
             ScreenLayout::Agents => render_tall_agents_screen(width, height, model, theme, fonts),
+            ScreenLayout::Media => render_tall_media_screen(width, height, model, theme, fonts),
         }
     } else {
         match model.layout {
-            ScreenLayout::Default => render_touchstrip(width, height, model, theme, fonts),
+            ScreenLayout::Default | ScreenLayout::Media => {
+                render_touchstrip(width, height, model, theme, fonts)
+            }
             ScreenLayout::Agents => render_agents_touchstrip(width, height, model, theme, fonts),
         }
     }
@@ -382,6 +434,462 @@ fn render_tall_agents_screen(
     }
 
     pm
+}
+
+/// Tall 720×384 Now Playing display (Galleon 100 SD OLED):
+/// Top dial pills directly under the physical dials, large rounded album art (cover-cropped),
+/// player source + playback badge, 2-line track title, artist/album, and a subtle low-profile
+/// 18-bar spectrum visualizer. Falls back cleanly to the clock when no media is active.
+fn render_tall_media_screen(
+    width: u16,
+    height: u16,
+    model: &ScreenModel,
+    theme: &OmarchyTheme,
+    fonts: &FontSet,
+) -> Pixmap {
+    let w = u32::from(width);
+    let h = u32::from(height);
+    let wf = w as f32;
+    let hf = h as f32;
+    let mut pm = Pixmap::new(w, h).expect("valid screen size");
+
+    let ThemeSurface {
+        bg,
+        panel,
+        fg,
+        muted,
+    } = ThemeSurface::from_theme(theme);
+    let base_accent = model.page_accent.unwrap_or(theme.accent);
+    let media_active = model.media.as_ref().filter(|m| m.has_media);
+    let art_accent = media_active.and_then(|m| m.art.as_ref().and_then(|a| a.accent));
+    let accent = art_accent.map_or(base_accent, |a| a.lerp(base_accent, 0.22));
+
+    pm.fill(rgb_to_color(bg));
+    fill_rounded(&mut pm, 0.0, 0.0, wf, 5.0, 0.0, accent);
+
+    let pad = 24.0;
+    let now = Local::now();
+    let clock_str = now.format("%H:%M · %a %-d").to_string();
+
+    draw_tall_top_dials(
+        &mut pm,
+        pad,
+        wf,
+        accent,
+        theme.red,
+        panel,
+        fg,
+        muted,
+        model,
+        media_active.map(|_| clock_str.as_str()),
+        fonts,
+    );
+
+    if let Some((title, body)) = &model.notification {
+        draw_tall_toast(
+            &mut pm, pad, wf, hf, accent, panel, fg, muted, title, body, fonts,
+        );
+        return pm;
+    }
+
+    let Some(media) = media_active else {
+        // Serene fallback clock when nothing is playing
+        let time_str = now.format("%H:%M").to_string();
+        draw_centered_text(&mut pm, &fonts.bold, 126.0, &time_str, wf * 0.5, 224.0, fg);
+        let date_str = now.format("%A, %b %-d").to_string();
+        draw_centered_text(
+            &mut pm,
+            &fonts.regular,
+            24.0,
+            &date_str,
+            wf * 0.5,
+            274.0,
+            muted,
+        );
+        let pill_w = 216.0;
+        let pill_h = 32.0;
+        let pill_x = (wf - pill_w) * 0.5;
+        let pill_y = 308.0;
+        fill_rounded(&mut pm, pill_x, pill_y, pill_w, pill_h, 16.0, panel);
+        draw_centered_text(
+            &mut pm,
+            &fonts.regular,
+            15.5,
+            "No media playing",
+            wf * 0.5,
+            pill_y + 21.0,
+            muted,
+        );
+        return pm;
+    };
+
+    // Main Now Playing card subtly tinted with artwork accent
+    let card_x = pad;
+    let card_y = 74.0;
+    let card_w = wf - pad * 2.0;
+    let card_h = (hf - card_y - 22.0).max(240.0);
+    let card_bg = panel.lerp(accent, 0.05);
+    fill_rounded(&mut pm, card_x, card_y, card_w, card_h, 16.0, card_bg);
+
+    // Left: crisp 240×240 cover-cropped rounded album art
+    let art_size = (card_h - 44.0).clamp(180.0, 244.0);
+    let art_x = card_x + 22.0;
+    let art_y = card_y + (card_h - art_size) * 0.5;
+    let art_r = 14.0;
+    if let Some(art) = &media.art {
+        draw_rounded_album_art(&mut pm, &art.pixmap, art_x, art_y, art_size, art_r);
+        stroke_rounded(
+            &mut pm,
+            (art_x, art_y, art_size, art_size),
+            art_r,
+            accent.lerp(panel, 0.55),
+            1.5,
+        );
+    } else {
+        draw_album_art_placeholder(&mut pm, art_x, art_y, art_size, art_r, bg, panel, accent);
+    }
+
+    // Right column: Source badge, 2-line track title, artist/album, subtle visualizer
+    let info_x = art_x + art_size + 26.0;
+    let info_w = (card_x + card_w - 24.0 - info_x).max(160.0);
+
+    // Status dot + Player source (left) + PLAYING/PAUSED (right)
+    let badge_y = art_y + 18.0;
+    let dot_col = if media.playing { accent } else { muted };
+    fill_rounded(&mut pm, info_x, badge_y - 10.0, 9.0, 9.0, 4.5, dot_col);
+    let src_label = if media.source.is_empty() {
+        "MEDIA".to_string()
+    } else {
+        media.source.to_ascii_uppercase()
+    };
+    let src_max_w = info_w - 92.0;
+    let src_fit = truncate_text(&fonts.bold, 14.5, &src_label, src_max_w);
+    draw_text(
+        &mut pm,
+        &fonts.bold,
+        14.5,
+        &src_fit,
+        info_x + 17.0,
+        badge_y,
+        accent,
+    );
+
+    let state_txt = if media.playing { "PLAYING" } else { "PAUSED" };
+    let state_w = measure_text(&fonts.bold, 12.5, state_txt);
+    draw_text(
+        &mut pm,
+        &fonts.bold,
+        12.5,
+        state_txt,
+        info_x + info_w - state_w,
+        badge_y - 0.5,
+        muted,
+    );
+
+    // Track title (up to 2 cleanly wrapped lines with ellipsis)
+    let title_raw = if media.title.is_empty() {
+        "Unknown Track"
+    } else {
+        media.title.as_str()
+    };
+    let title_size = 26.0;
+    let title_lines = wrap_and_truncate(&fonts.bold, title_size, title_raw, info_w, 2);
+    let title_y0 = art_y + 58.0;
+    let title_step = 33.0;
+    for (i, line) in title_lines.iter().enumerate() {
+        draw_text(
+            &mut pm,
+            &fonts.bold,
+            title_size,
+            line,
+            info_x,
+            title_y0 + (i as f32) * title_step,
+            fg,
+        );
+    }
+
+    // Artist + optional Album
+    let mut meta_y = title_y0 + (title_lines.len() as f32) * title_step + 4.0;
+    if !media.artist.is_empty() {
+        let artist_fit = truncate_text(&fonts.regular, 20.0, &media.artist, info_w);
+        draw_text(
+            &mut pm,
+            &fonts.regular,
+            20.0,
+            &artist_fit,
+            info_x,
+            meta_y,
+            fg.lerp(muted, 0.25),
+        );
+        meta_y += 26.0;
+    }
+    if !media.album.is_empty()
+        && !media.album.eq_ignore_ascii_case(&media.title)
+        && !media.album.eq_ignore_ascii_case(&media.artist)
+    {
+        let album_fit = truncate_text(&fonts.regular, 16.0, &media.album, info_w);
+        draw_text(
+            &mut pm,
+            &fonts.regular,
+            16.0,
+            &album_fit,
+            info_x,
+            meta_y,
+            muted,
+        );
+    }
+
+    // Subtle low-profile 18-bar spectrum visualizer tucked along the bottom of the right column
+    let viz_bars = 18usize;
+    let viz_max_h = 34.0;
+    let viz_min_h = 4.0;
+    let viz_bottom = art_y + art_size - 4.0;
+    let gap = 8.0;
+    let bar_w = ((info_w - gap * ((viz_bars - 1) as f32)) / viz_bars as f32).max(4.0);
+    let resting_col = muted.lerp(card_bg, 0.48);
+
+    for i in 0..viz_bars {
+        let level = if media.playing {
+            media.levels.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let bh = viz_min_h + level * (viz_max_h - viz_min_h);
+        let bx = info_x + (i as f32) * (bar_w + gap);
+        let by = viz_bottom - bh;
+        let col = if level > 0.02 {
+            resting_col.lerp(accent, 0.35 + 0.55 * level)
+        } else {
+            resting_col
+        };
+        fill_rounded(&mut pm, bx, by, bar_w, bh, bar_w * 0.5, col);
+    }
+
+    pm
+}
+
+fn draw_rounded_album_art(
+    pm: &mut Pixmap,
+    src: &Pixmap,
+    dst_x: f32,
+    dst_y: f32,
+    dst_size: f32,
+    radius: f32,
+) {
+    let sw = src.width() as f32;
+    let sh = src.height() as f32;
+    if sw <= 0.0 || sh <= 0.0 {
+        return;
+    }
+
+    // Cover-crop into a centered square so 16:9 or 1:1 artwork fills the frame cleanly.
+    let scale = (dst_size / sw).max(dst_size / sh);
+    let tx = dst_x + (dst_size - sw * scale) * 0.5;
+    let ty = dst_y + (dst_size - sh * scale) * 0.5;
+
+    let mut mask = Mask::new(pm.width(), pm.height());
+    if let (Some(mask), Some(path)) = (
+        mask.as_mut(),
+        rounded_rect(dst_x, dst_y, dst_size, dst_size, radius),
+    ) {
+        mask.fill_path(&path, FillRule::Winding, true, Transform::identity());
+        let paint = PixmapPaint {
+            opacity: 1.0,
+            blend_mode: tiny_skia::BlendMode::SourceOver,
+            quality: FilterQuality::Bilinear,
+        };
+        pm.draw_pixmap(
+            0,
+            0,
+            src.as_ref(),
+            &paint,
+            Transform::from_scale(scale, scale).post_translate(tx, ty),
+            Some(mask),
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_album_art_placeholder(
+    pm: &mut Pixmap,
+    x: f32,
+    y: f32,
+    size: f32,
+    radius: f32,
+    bg: Rgb,
+    panel: Rgb,
+    accent: Rgb,
+) {
+    let tile_bg = bg.lerp(accent, 0.12);
+    fill_rounded(pm, x, y, size, size, radius, tile_bg);
+    stroke_rounded(
+        pm,
+        (x, y, size, size),
+        radius,
+        accent.lerp(panel, 0.55),
+        1.5,
+    );
+    // Minimalist vinyl-groove concentric rings
+    let cx = x + size * 0.5;
+    let cy = y + size * 0.5;
+    for (frac, alpha) in [(0.70, 0.20), (0.48, 0.28), (0.24, 0.45)] {
+        let d = size * frac;
+        stroke_rounded(
+            pm,
+            (cx - d * 0.5, cy - d * 0.5, d, d),
+            d * 0.5,
+            tile_bg.lerp(accent, alpha),
+            2.0,
+        );
+    }
+    let dot = size * 0.10;
+    fill_rounded(
+        pm,
+        cx - dot * 0.5,
+        cy - dot * 0.5,
+        dot,
+        dot,
+        dot * 0.5,
+        accent,
+    );
+}
+
+/// Extract a comfortably bright, saturated accent color from album artwork pixels.
+fn extract_vibrant_accent(pm: &Pixmap) -> Option<Rgb> {
+    let data = pm.data();
+    let total_px = (pm.width() as usize).saturating_mul(pm.height() as usize);
+    if total_px == 0 {
+        return None;
+    }
+    let step = (total_px / 900).max(1);
+
+    // 12 hue buckets (30° each) weighted by saturation and pleasant mid-high luminance
+    let mut sum_r = [0.0f64; 12];
+    let mut sum_g = [0.0f64; 12];
+    let mut sum_b = [0.0f64; 12];
+    let mut weight = [0.0f64; 12];
+
+    for idx in (0..total_px).step_by(step) {
+        let off = idx * 4;
+        let a = data[off + 3];
+        if a < 180 {
+            continue;
+        }
+        let af = f32::from(a) / 255.0;
+        let r = (f32::from(data[off]) / af).clamp(0.0, 255.0);
+        let g = (f32::from(data[off + 1]) / af).clamp(0.0, 255.0);
+        let b = (f32::from(data[off + 2]) / af).clamp(0.0, 255.0);
+
+        let max = r.max(g).max(b);
+        let min = r.min(g).min(b);
+        let delta = max - min;
+        if delta < 28.0 || max < 65.0 || min > 235.0 {
+            continue;
+        }
+        let sat = delta / max;
+        let lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0;
+        let lum_score = 1.0 - (lum - 0.58).abs() * 1.4;
+        if lum_score <= 0.05 {
+            continue;
+        }
+        let hue = if (max - r).abs() < 0.01 {
+            60.0 * (((g - b) / delta).rem_euclid(6.0))
+        } else if (max - g).abs() < 0.01 {
+            60.0 * (((b - r) / delta) + 2.0)
+        } else {
+            60.0 * (((r - g) / delta) + 4.0)
+        };
+        let bucket = ((hue / 30.0).floor() as usize) % 12;
+        let w = f64::from(sat * sat * lum_score);
+        sum_r[bucket] += f64::from(r) * w;
+        sum_g[bucket] += f64::from(g) * w;
+        sum_b[bucket] += f64::from(b) * w;
+        weight[bucket] += w;
+    }
+
+    let (best_idx, best_w) = weight
+        .iter()
+        .copied()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(&b.1))?;
+    if best_w < 1.5 {
+        return None;
+    }
+    let mut rgb = Rgb::new(
+        (sum_r[best_idx] / best_w).round().clamp(0.0, 255.0) as u8,
+        (sum_g[best_idx] / best_w).round().clamp(0.0, 255.0) as u8,
+        (sum_b[best_idx] / best_w).round().clamp(0.0, 255.0) as u8,
+    );
+    // Gently lift very dark accents so text/bars stay legible on dark OLED glass
+    let lum = 0.2126 * f32::from(rgb.r) + 0.7152 * f32::from(rgb.g) + 0.0722 * f32::from(rgb.b);
+    if lum < 105.0 {
+        rgb = rgb.lerp(Rgb::WHITE, 0.28);
+    }
+    Some(rgb)
+}
+
+fn truncate_text(font: &fontdue::Font, size: f32, text: &str, max_w: f32) -> String {
+    if measure_text(font, size, text) <= max_w {
+        return text.to_string();
+    }
+    let ellipsis = "...";
+    let mut out = String::new();
+    for ch in text.chars() {
+        let mut candidate = out.clone();
+        candidate.push(ch);
+        candidate.push_str(ellipsis);
+        if measure_text(font, size, &candidate) > max_w {
+            break;
+        }
+        out.push(ch);
+    }
+    let trimmed = out.trim_end();
+    format!("{trimmed}{ellipsis}")
+}
+
+fn wrap_and_truncate(
+    font: &fontdue::Font,
+    size: f32,
+    text: &str,
+    max_w: f32,
+    max_lines: usize,
+) -> Vec<String> {
+    if max_lines <= 1 || measure_text(font, size, text) <= max_w {
+        return vec![truncate_text(font, size, text, max_w)];
+    }
+
+    let words: Vec<&str> = text.split_whitespace().collect();
+    if words.len() <= 1 {
+        return vec![truncate_text(font, size, text, max_w)];
+    }
+
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    let mut idx = 0;
+    while idx < words.len() {
+        let w = words[idx];
+        let candidate = if current.is_empty() {
+            w.to_string()
+        } else {
+            format!("{current} {w}")
+        };
+        if measure_text(font, size, &candidate) <= max_w || current.is_empty() {
+            current = candidate;
+            idx += 1;
+        } else {
+            lines.push(current);
+            current = String::new();
+            if lines.len() + 1 == max_lines {
+                let rest = words[idx..].join(" ");
+                lines.push(truncate_text(font, size, &rest, max_w));
+                return lines;
+            }
+        }
+    }
+    if !current.is_empty() {
+        lines.push(truncate_text(font, size, &current, max_w));
+    }
+    lines
 }
 
 /// Compact top-left and top-right dial pills anchored directly beneath Galleon 100 SD's

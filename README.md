@@ -19,7 +19,7 @@ Single stripped binary (~2.5 MB), zero C/Qt/libusb runtime dependencies, ~0% idl
 - **Spatial RGB overlays & signals:** Layered compositor with 30 fps 2D radial `ripple`, `sweep`, `heartbeat`, and `breathe` pulses (`keel rgb pulse`) that roll across the keyboard and onto HID LampArray dial rings, plus per-key highlights (`keel rgb key`).
 - **Omarchy-native Stream Deck actions:** Built-in pages and dials wired straight into Omarchy's native stack:
   - Per-monitor Hyprland Lua workspaces (`o.workspaces.focus(N)`, `hl.dsp.*`)
-  - Native media controls + OSD via `omarchy-shell -q media ...` (no `playerctl` required)
+  - Native media controls + OSD via `omarchy-shell -q media ...` (no `playerctl` required), plus a live **Now Playing** Galleon OLED layout (`screen = "media"`) showing album art, track/artist/album, and a subtle 18-bar PipeWire audio visualizer (falls back cleanly to the clock when idle)
   - Physical-sink volume/mute + OSD via `omarchy-audio-output-volume`
   - Default launchers (`omarchy-launch-browser`, `omarchy-launch-terminal`, `omarchy-launch-files`, `omarchy-launch-tui`, `omarchy-capture-screenshot`, `omarchy-menu toggle theme`)
   - Live **AI Agents** page (`Claude`, `Codex`, `Gemini / Agy`) reading Omarchy's `~/.local/state/omarchy/agents/usage/*.json` via `inotify` (zero redundant API polling): remaining session/weekly gauges (tap to cycle), context remaining, atomic Claude/Codex Fast Mode toggles, refresh/panel/launch keys, per-page OLED & touch-strip dashboards (`screen = "agents"`), and low-quota RGB pulse alerts

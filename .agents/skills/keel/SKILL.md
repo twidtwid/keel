@@ -56,7 +56,7 @@ keel reload
 
 - Most changes hot-reload automatically via `inotify` on save (`rgb.mode`, `rgb.style`, `rgb.color`, `rgb.brightness`, `omarchy.theme_file`, `agents.*`, and per-deck `brightness`, `pages` including per-page `screen`, `dials`).
 - Changes to `rgb.dial_rings` or `decks.<slug>.enabled` require `systemctl --user restart keel.service`.
-- Full schema (custom pages, per-page `screen = "default" | "agents"` with page-1 inheritance, `[agents]`, dials, SVG icons, and all 17 action types): [docs/CONFIGURATION.md](../../../docs/CONFIGURATION.md).
+- Full schema (custom pages, per-page `screen = "default" | "agents" | "media"` with page-1 inheritance, `[agents]`, dials, SVG icons, and all 17 action types): [docs/CONFIGURATION.md](../../../docs/CONFIGURATION.md).
 - **Mac keycaps / key remaps:** Keep Corsair Web Hub key assignments at factory defaults (Bragi `mode 2` firmware suppresses onboard Web Hub remaps from standard USB HID). Configure swaps at the OS level instead—on Omarchy via a per-device `hl.device({ name = "corsair-...", kb_options = "omarchy:shift_caps_compose,altwin:swap_lalt_lwin" })` rule in `~/.config/hypr/input.lua` (leaves Apple/built-in keyboards untouched), and on macOS via *System Settings → Keyboard → Modifier Keys*.
 - **Visual verification:** After customizing Stream Deck pages or dials, render an offline preview (`keel preview --device <slug> --out /tmp/preview.png`) to confirm labels and icons fit cleanly.
 

@@ -9,6 +9,7 @@ use crate::compositor::RgbCompositor;
 use crate::ipc::{
     DaemonStatus, DeckStatus, DeviceStatus, PulseStyle, Request, Response, ThemeSummary,
 };
+use crate::media::MediaService;
 use crate::watcher::{AgentWatcher, FileWatcher};
 use anyhow::{Context, Result};
 use chrono::{Local, Timelike};
@@ -413,6 +414,7 @@ impl ManagedDeck {
         &self,
         theme: &OmarchyTheme,
         agents: &AgentStore,
+        media: &MediaService,
         volume: (Option<u8>, bool),
         rgb_brightness: u8,
         now: Instant,
@@ -454,6 +456,11 @@ impl ManagedDeck {
         } else {
             Vec::new()
         };
+        let media_now = if layout == ScreenLayout::Media {
+            Some(media.snapshot())
+        } else {
+            None
+        };
 
         ScreenModel {
             layout,
@@ -464,14 +471,17 @@ impl ManagedDeck {
             notification: notif,
             dials,
             agents: agent_rows,
+            media: media_now,
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_and_flush(
         &mut self,
         theme: &OmarchyTheme,
         fonts: &FontSet,
         agents: &AgentStore,
+        media: &MediaService,
         volume: (Option<u8>, bool),
         rgb_brightness: u8,
         now: Instant,
@@ -513,7 +523,8 @@ impl ManagedDeck {
         }
 
         if draw_screen && let Some((sw, sh)) = self.screen.size() {
-            let screen_model = self.build_screen_model(theme, agents, volume, rgb_brightness, now);
+            let screen_model =
+                self.build_screen_model(theme, agents, media, volume, rgb_brightness, now);
             let pixmap = render_screen(sw, sh, &screen_model, theme, fonts);
             match encode_jpeg(&pixmap, JPEG_QUALITY) {
                 Ok(jpeg) => {
@@ -541,6 +552,7 @@ pub struct Daemon {
     volume: (Option<u8>, bool),
     agents: AgentStore,
     agent_alerts: LowAlertTracker,
+    media: MediaService,
 }
 
 impl Daemon {
@@ -641,6 +653,7 @@ impl Daemon {
         let agents = AgentStore::load(agent_paths);
         let mut agent_alerts = LowAlertTracker::new();
         agent_alerts.seed(&agents, config.agents.low_threshold);
+        let media = MediaService::new()?;
 
         let mut daemon = Self {
             config_path: config_path.clone(),
@@ -654,6 +667,7 @@ impl Daemon {
             volume,
             agents,
             agent_alerts,
+            media,
         };
 
         // Block SIGINT/SIGTERM/SIGHUP/SIGCHLD so signalfd handles clean shutdown,
@@ -730,6 +744,12 @@ impl Daemon {
                 }
             }
 
+            // Sync background media/visualizer worker with whether any screen is on ScreenLayout::Media
+            let any_media_screen = self.decks.iter().any(|d| {
+                d.screen.size().is_some() && d.effective_screen_layout() == ScreenLayout::Media
+            });
+            self.media.set_active(any_media_screen);
+
             // Send keep-alives & flush dirty Stream Decks, detaching any deck on fatal I/O error.
             let mut failed_decks = Vec::new();
             for (idx, deck) in self.decks.iter_mut().enumerate() {
@@ -747,6 +767,7 @@ impl Daemon {
                         self.compositor.theme(),
                         fonts,
                         &self.agents,
+                        &self.media,
                         self.volume,
                         self.compositor.brightness(),
                         now,
@@ -790,16 +811,18 @@ impl Daemon {
                 ipc_ready,
                 watch_ready,
                 agent_watch_ready,
+                media_ready,
                 ready_decks,
                 dead_decks,
                 ready_rgb,
                 dead_rgb,
             ) = {
-                let mut pollfds = Vec::with_capacity(4 + deck_fds.len() + rgb_monitors.len());
+                let mut pollfds = Vec::with_capacity(5 + deck_fds.len() + rgb_monitors.len());
                 pollfds.push(PollFd::new(sigfd.as_fd(), PollFlags::POLLIN));
                 pollfds.push(PollFd::new(listener.as_fd(), PollFlags::POLLIN));
                 pollfds.push(PollFd::new(watcher.as_fd(), PollFlags::POLLIN));
                 pollfds.push(PollFd::new(agent_watcher.as_fd(), PollFlags::POLLIN));
+                pollfds.push(PollFd::new(self.media.wakeup_fd(), PollFlags::POLLIN));
 
                 for &(_, fd) in &deck_fds {
                     // SAFETY: owned by `self.decks` which outlives `pollfds`.
@@ -822,8 +845,9 @@ impl Daemon {
                 let ipc_ready = is_readable(&pollfds[1]);
                 let watch_ready = is_readable(&pollfds[2]);
                 let agent_watch_ready = is_readable(&pollfds[3]);
+                let media_ready = is_readable(&pollfds[4]);
 
-                let deck_base = 4;
+                let deck_base = 5;
                 let mut ready_decks = Vec::new();
                 let mut dead_decks = Vec::new();
                 for (i, &(idx, _)) in deck_fds.iter().enumerate() {
@@ -852,6 +876,7 @@ impl Daemon {
                     ipc_ready,
                     watch_ready,
                     agent_watch_ready,
+                    media_ready,
                     ready_decks,
                     dead_decks,
                     ready_rgb,
@@ -903,6 +928,17 @@ impl Daemon {
             // 3b. Omarchy agent usage / live context / fast-mode config changes (inotify)
             if agent_watch_ready && agent_watcher.drain_events() && self.agents.refresh() {
                 self.on_agents_changed(Instant::now());
+            }
+
+            // 3c. Live Omarchy media status / album art / subtle audio visualizer updates
+            if media_ready && self.media.drain_wakeup() {
+                for d in &mut self.decks {
+                    if d.screen.size().is_some()
+                        && d.effective_screen_layout() == ScreenLayout::Media
+                    {
+                        d.mark_screen_dirty();
+                    }
+                }
             }
 
             // 4. Stream Deck inputs (keys, dials, touchstrip) & clean disconnect detachment
@@ -1103,7 +1139,10 @@ impl Daemon {
                     d.mark_screen_dirty();
                 }
             }
-            ActionConfig::Media { command } => spawn_media(command),
+            ActionConfig::Media { command } => {
+                spawn_media(command);
+                self.media.kick();
+            }
             ActionConfig::Key { key } => {
                 // Momentary key tap when invoked from dials/touchstrip (keys track press/release above).
                 if let Err(err) = self.keypad.tap_key(key) {

@@ -62,7 +62,7 @@ brightness = 80       # 0..=100 (hot-reloaded)
 [[decks.galleon-100-sd.pages]]
 name = "Work"
 color = "#7aa2f7"     # optional page accent override (#rrggbb or theme color name)
-screen = "default"    # optional per-page screen layout: "default" | "agents" (omitting inherits page 1's `screen`)
+screen = "default"    # optional per-page screen layout: "default" | "agents" | "media" (omitting inherits page 1's `screen`)
 
   [[decks.galleon-100-sd.pages.keys]]
   key = 0             # 0-based index (left-to-right, top-to-bottom)

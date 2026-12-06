@@ -44,7 +44,7 @@ rgb_alerts = true
 
 # Optional per-deck overrides (galleon-100-sd, stream-deck-plus, stream-deck-mini).
 # Custom `pages` and `dials` merge independently over built-in Omarchy defaults.
-# Each page may set `screen = "default" | "agents"`; omitting `screen` inherits page 1's `screen`.
+# Each page may set `screen = "default" | "agents" | "media"`; omitting `screen` inherits page 1's `screen`.
 # Full schema and all 17 action types: docs/CONFIGURATION.md
 #
 # [decks.galleon-100-sd]

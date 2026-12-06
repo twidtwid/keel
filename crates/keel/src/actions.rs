@@ -354,7 +354,7 @@ pub fn reap_children() {
     }
 }
 
-fn reset_child_signals(cmd: &mut Command) {
+pub fn reset_child_signals(cmd: &mut Command) {
     // SAFETY: `SigSet::empty().thread_set_mask()` invokes only async-signal-safe
     // POSIX `sigemptyset` + `pthread_sigmask` / `sigprocmask`. `keel` blocks
     // SIGINT/SIGTERM/SIGHUP/SIGCHLD for its `signalfd` event loop; child processes
