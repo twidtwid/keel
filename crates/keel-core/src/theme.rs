@@ -196,7 +196,6 @@ impl OmarchyTheme {
             .to_led()
     }
 
-    #[must_use]
     pub fn resolve_color(&self, name_or_hex: &str) -> Result<Rgb> {
         let lower = name_or_hex.trim().to_ascii_lowercase();
         match lower.as_str() {
@@ -217,15 +216,15 @@ impl OmarchyTheme {
 
 fn clean_toml_value(raw: &str) -> String {
     let trimmed = raw.trim();
-    if let Some(rest) = trimmed.strip_prefix('"') {
-        if let Some(end) = rest.find('"') {
-            return rest[..end].trim().to_string();
-        }
+    if let Some(rest) = trimmed.strip_prefix('"')
+        && let Some(end) = rest.find('"')
+    {
+        return rest[..end].trim().to_string();
     }
-    if let Some(rest) = trimmed.strip_prefix('\'') {
-        if let Some(end) = rest.find('\'') {
-            return rest[..end].trim().to_string();
-        }
+    if let Some(rest) = trimmed.strip_prefix('\'')
+        && let Some(end) = rest.find('\'')
+    {
+        return rest[..end].trim().to_string();
     }
     // Bare value (possibly starting with `#rrggbb`) followed by optional trailing `# comment`.
     if let Some(rest) = trimmed.strip_prefix('#') {

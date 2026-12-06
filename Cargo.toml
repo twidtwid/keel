@@ -14,7 +14,6 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/twidtwid/keel"
-homepage = "https://github.com/twidtwid/keel"
 description = "Unified, event-driven Rust daemon and CLI for Corsair RGB keyboards, HID LampArray dials, and Stream Deck devices on Omarchy"
 keywords = ["omarchy", "hyprland", "corsair", "streamdeck", "rgb"]
 categories = ["command-line-utilities", "hardware-support"]

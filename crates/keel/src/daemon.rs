@@ -964,13 +964,12 @@ impl Daemon {
         }
         for ev in events {
             if ev.pressed {
-                if let Some(target) = self.host_remaps.get(&ev.index).cloned() {
-                    // Only synthesize keys that Corsair firmware actually suppressed from hidraw10.
-                    if !src.std_hid_already_has(ev.index)
-                        && self.keypad.set_key(&target, true).is_ok()
-                    {
-                        self.forwarded_bragi_keys.insert(ev.index, target);
-                    }
+                // Only synthesize keys that Corsair firmware actually suppressed from hidraw10.
+                if let Some(target) = self.host_remaps.get(&ev.index).cloned()
+                    && !src.std_hid_already_has(ev.index)
+                    && self.keypad.set_key(&target, true).is_ok()
+                {
+                    self.forwarded_bragi_keys.insert(ev.index, target);
                 }
             } else if let Some(target) = self.forwarded_bragi_keys.remove(&ev.index) {
                 let _ = self.keypad.set_key(&target, false);
