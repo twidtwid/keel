@@ -24,6 +24,7 @@ USAGE:
   keel daemon [--config PATH] [--socket PATH] [--exclude SLUG]...
   keel status [--json] [--socket PATH]
   keel rgb set <theme|onboard|COLOR> [--style palette|gradient|duotone|accent] [--brightness 0..100] [--json]
+  keel rgb brightness <up|down|+N|-N|0..100> [STEP] [--json]
   keel rgb pulse <COLOR> [--style ripple|sweep|heartbeat|breathe] [--origin KEY] [--cycles N] [--duration SECS] [--json]
   keel rgb key <KEY[,KEY...]> <COLOR> [--effect steady|pulse] [--duration SECS] [--json]
   keel rgb clear [--json]
@@ -268,10 +269,54 @@ fn handle_screen(mut args: Arguments, socket: &Path, json_out: bool) -> Result<(
 
 fn handle_rgb(mut args: Arguments, socket: &Path, json_out: bool) -> Result<()> {
     let Some(sub) = args.subcommand()? else {
-        bail!("expected rgb subcommand: set | pulse | key | clear");
+        bail!("expected rgb subcommand: set | brightness | pulse | key | clear");
     };
 
     let req = match sub.as_str() {
+        "brightness" => {
+            let arg: String = args
+                .free_from_str()
+                .context("expected brightness: up | down | +N | -N | 0..100")?;
+            match arg.to_ascii_lowercase().as_str() {
+                "up" => {
+                    let step: i8 = args.opt_free_from_str()?.unwrap_or(10);
+                    reject_extra(args)?;
+                    Request::RgbBrightness {
+                        delta: Some(step.abs()),
+                        value: None,
+                    }
+                }
+                "down" => {
+                    let step: i8 = args.opt_free_from_str()?.unwrap_or(10);
+                    reject_extra(args)?;
+                    Request::RgbBrightness {
+                        delta: Some(-step.abs()),
+                        value: None,
+                    }
+                }
+                raw if raw.starts_with('+') || raw.starts_with('-') => {
+                    reject_extra(args)?;
+                    let delta: i8 = raw
+                        .parse()
+                        .with_context(|| format!("invalid brightness delta '{raw}'"))?;
+                    Request::RgbBrightness {
+                        delta: Some(delta),
+                        value: None,
+                    }
+                }
+                raw => {
+                    reject_extra(args)?;
+                    let value: u8 = raw
+                        .trim_end_matches('%')
+                        .parse()
+                        .with_context(|| format!("invalid brightness value '{raw}' (0..=100)"))?;
+                    Request::RgbBrightness {
+                        delta: None,
+                        value: Some(value),
+                    }
+                }
+            }
+        }
         "set" => {
             let style: Option<ThemeStyle> = args.opt_value_from_fn("--style", parse_style)?;
             let brightness: Option<u8> = args.opt_value_from_str("--brightness")?;
@@ -339,7 +384,11 @@ fn handle_rgb(mut args: Arguments, socket: &Path, json_out: bool) -> Result<()> 
             reject_extra(args)?;
             Request::RgbClear
         }
-        other => bail!("unknown rgb subcommand '{other}' (expected set | pulse | key | clear)"),
+        other => {
+            bail!(
+                "unknown rgb subcommand '{other}' (expected set | brightness | pulse | key | clear)"
+            )
+        }
     };
 
     let resp = send_ipc(socket, &req)?;

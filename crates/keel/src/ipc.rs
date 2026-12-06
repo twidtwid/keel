@@ -15,6 +15,12 @@ pub enum Request {
         #[serde(default)]
         brightness: Option<u8>,
     },
+    RgbBrightness {
+        #[serde(default)]
+        delta: Option<i8>,
+        #[serde(default)]
+        value: Option<u8>,
+    },
     RgbPulse {
         color: String,
         #[serde(default)]

@@ -221,6 +221,20 @@ impl RgbCompositor {
         Ok(brightness_changed)
     }
 
+    /// Set absolute brightness (`0..=100`). Returns `Ok(true)` if changed.
+    pub fn set_brightness(&mut self, value: u8) -> Result<bool> {
+        if value > 100 {
+            bail!("brightness must be 0..=100");
+        }
+        if value != self.brightness {
+            self.brightness = value;
+            self.render_state = RgbRenderState::Dirty;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
     /// Adjust brightness by `delta`, clamped to `0..=100`. Returns `true` if changed.
     pub fn adjust_brightness(&mut self, delta: i32) -> bool {
         let next = (i32::from(self.brightness) + delta).clamp(0, 100) as u8;

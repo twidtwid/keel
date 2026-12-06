@@ -1574,6 +1574,26 @@ impl Daemon {
                     Err(err) => Response::err(err.to_string()),
                 }
             }
+            Request::RgbBrightness { delta, value } => {
+                let changed = match (delta, value) {
+                    (Some(d), None) => Ok(self.compositor.adjust_brightness(i32::from(d))),
+                    (None, Some(v)) => self.compositor.set_brightness(v),
+                    _ => Err(anyhow::anyhow!(
+                        "expected either brightness delta or absolute value"
+                    )),
+                };
+                match changed {
+                    Ok(did_change) => {
+                        if did_change {
+                            for d in &mut self.decks {
+                                d.mark_screen_dirty();
+                            }
+                        }
+                        Response::ok_msg(format!("brightness={}%", self.compositor.brightness()))
+                    }
+                    Err(err) => Response::err(err.to_string()),
+                }
+            }
             Request::RgbPulse {
                 color,
                 style,
