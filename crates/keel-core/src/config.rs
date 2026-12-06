@@ -439,7 +439,12 @@ fn builtin_deck_config(slug: &str) -> DeckConfig {
                     name: "Agents".to_string(),
                     color: Some("#7dcfff".into()),
                     screen: Some(ScreenLayout::Agents),
+                    // Column-per-agent layout on the 3x4 grid:
+                    //   Col 0 (Claude): Usage, Context, Fast, Open
+                    //   Col 1 (Codex):  Usage, Context, Fast, Open
+                    //   Col 2 (Gemini): Usage, Refresh, Agents Panel, Open
                     keys: vec![
+                        // Row 0: Usage gauges
                         k(
                             0,
                             "Claude",
@@ -464,6 +469,7 @@ fn builtin_deck_config(slug: &str) -> DeckConfig {
                                 agent: "agy".into(),
                             },
                         ),
+                        // Row 1: Context remaining + Refresh
                         k(
                             3,
                             "Claude",
@@ -482,6 +488,13 @@ fn builtin_deck_config(slug: &str) -> DeckConfig {
                         ),
                         k(
                             5,
+                            "Refresh",
+                            Some("Usage"),
+                            ActionConfig::AgentRefresh { agent: None },
+                        ),
+                        // Row 2: Fast Mode toggles + Agents panel
+                        k(
+                            6,
                             "Claude",
                             Some("Fast"),
                             ActionConfig::AgentFast {
@@ -489,20 +502,15 @@ fn builtin_deck_config(slug: &str) -> DeckConfig {
                             },
                         ),
                         k(
-                            6,
+                            7,
                             "Codex",
                             Some("Fast"),
                             ActionConfig::AgentFast {
                                 agent: "codex".into(),
                             },
                         ),
-                        k(
-                            7,
-                            "Refresh",
-                            Some("Usage"),
-                            ActionConfig::AgentRefresh { agent: None },
-                        ),
                         k(8, "Agents", Some("Panel"), ActionConfig::AgentPanel),
+                        // Row 3: Launchers
                         k(
                             9,
                             "Claude",
