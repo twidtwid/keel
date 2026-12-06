@@ -13,36 +13,53 @@ pub struct ThemeSurface {
 impl ThemeSurface {
     #[must_use]
     pub fn from_theme(theme: &OmarchyTheme) -> Self {
+        let bg = theme
+            .colors
+            .get("darker_background")
+            .copied()
+            .unwrap_or(theme.background);
+        let panel = theme
+            .colors
+            .get("lighter_background")
+            .copied()
+            .unwrap_or(theme.selection);
+        let fg = theme
+            .colors
+            .get("bright_foreground")
+            .copied()
+            .unwrap_or(theme.foreground);
+        let raw_muted = theme
+            .colors
+            .get("dark_foreground")
+            .copied()
+            .unwrap_or(theme.muted);
+        // Ensure secondary labels stay comfortably legible on physical OLED/LCD glass
+        // even when a theme's color8 sits close in luminance to its selection/panel color.
+        let panel_lum = luminance(panel);
+        let muted_lum = luminance(raw_muted);
+        let muted = if (muted_lum - panel_lum).abs() < 75.0 {
+            raw_muted.lerp(fg, 0.45)
+        } else {
+            raw_muted
+        };
         Self {
-            bg: theme
-                .colors
-                .get("darker_background")
-                .copied()
-                .unwrap_or(theme.background),
-            panel: theme
-                .colors
-                .get("lighter_background")
-                .copied()
-                .unwrap_or(theme.selection),
-            fg: theme
-                .colors
-                .get("bright_foreground")
-                .copied()
-                .unwrap_or(theme.foreground),
-            muted: theme
-                .colors
-                .get("dark_foreground")
-                .copied()
-                .unwrap_or(theme.muted),
+            bg,
+            panel,
+            fg,
+            muted,
         }
     }
 }
 
 #[must_use]
+fn luminance(rgb: Rgb) -> f32 {
+    0.2126 * f32::from(rgb.r) + 0.7152 * f32::from(rgb.g) + 0.0722 * f32::from(rgb.b)
+}
+
+#[must_use]
 pub fn contrast_on(bg: Rgb) -> Rgb {
     // Perceived luminance (Rec. 709)
-    let lum = 0.2126 * f32::from(bg.r) + 0.7152 * f32::from(bg.g) + 0.0722 * f32::from(bg.b);
-    if lum > 140.0 {
+    if luminance(bg) > 140.0 {
         Rgb::new(0x13, 0x14, 0x1c)
     } else {
         Rgb::WHITE
@@ -106,6 +123,48 @@ pub fn stroke_rounded(
         };
         pm.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
     }
+}
+
+/// Render an SVG file scaled to fit inside a `box_px × box_px` square at `(dst_x, dst_y)`.
+/// Returns `true` if the SVG loaded and rendered successfully.
+pub fn draw_svg_box(
+    pm: &mut Pixmap,
+    svg_path: &std::path::Path,
+    dst_x: i32,
+    dst_y: i32,
+    box_px: u32,
+) -> bool {
+    if box_px == 0 {
+        return false;
+    }
+    let Ok(svg_data) = std::fs::read(svg_path) else {
+        return false;
+    };
+    let Ok(tree) = resvg::usvg::Tree::from_data(&svg_data, &resvg::usvg::Options::default()) else {
+        return false;
+    };
+    let Some(mut icon_pm) = Pixmap::new(box_px, box_px) else {
+        return false;
+    };
+    let tree_size = tree.size();
+    let scale = (box_px as f32 / tree_size.width().max(1.0))
+        .min(box_px as f32 / tree_size.height().max(1.0));
+    let tx = (box_px as f32 - tree_size.width() * scale) * 0.5;
+    let ty = (box_px as f32 - tree_size.height() * scale) * 0.5;
+    resvg::render(
+        &tree,
+        Transform::from_scale(scale, scale).post_translate(tx, ty),
+        &mut icon_pm.as_mut(),
+    );
+    pm.draw_pixmap(
+        dst_x,
+        dst_y,
+        icon_pm.as_ref(),
+        &tiny_skia::PixmapPaint::default(),
+        Transform::identity(),
+        None,
+    );
+    true
 }
 
 #[cfg(test)]

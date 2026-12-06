@@ -1,21 +1,24 @@
 use crate::actions::{
-    KeySource, VirtualKeypad, adjust_volume, read_system_volume, reap_children, spawn_hyprctl,
-    spawn_media, spawn_shell, toggle_mute,
+    KeySource, VirtualKeypad, adjust_volume, read_system_volume, reap_children, spawn_agent_launch,
+    spawn_agent_panel, spawn_agent_refresh, spawn_hyprctl, spawn_media, spawn_shell, toggle_mute,
+};
+use crate::agents_ui::{
+    build_dashboard_rows, format_context_toast, format_usage_toast, resolve_key_tile,
 };
 use crate::compositor::RgbCompositor;
 use crate::ipc::{
     DaemonStatus, DeckStatus, DeviceStatus, PulseStyle, Request, Response, ThemeSummary,
 };
-use crate::watcher::FileWatcher;
+use crate::watcher::{AgentWatcher, FileWatcher};
 use anyhow::{Context, Result};
 use chrono::{Local, Timelike};
 use keel_core::{
-    ActionConfig, Config, DeckConfig, DeckDevice, DeckEvent, OmarchyTheme, Rgb, RgbDevice, RgbKind,
-    RgbMode,
+    ActionConfig, AgentStore, Config, DeckConfig, DeckDevice, DeckEvent, LowAlertTracker,
+    OmarchyTheme, Rgb, RgbDevice, RgbKind, RgbMode, ScreenLayout,
 };
 use keel_render::{
-    DialHint, FontSet, KeyTileModel, ScreenModel, encode_for_deck, encode_jpeg, render_key_tile,
-    render_screen, screen_shows_clock,
+    DialHint, FontSet, ScreenModel, encode_for_deck, encode_jpeg, render_key_tile, render_screen,
+    screen_shows_clock,
 };
 use keel_streamdeck::HidrawDeckDevice;
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
@@ -137,6 +140,20 @@ impl DeckScreen {
         }
     }
 
+    fn show_toast(
+        &mut self,
+        title: String,
+        body: String,
+        duration: Duration,
+        now: Instant,
+    ) -> bool {
+        self.set_toast(Toast {
+            title,
+            body,
+            expires_at: now + duration,
+        })
+    }
+
     fn expire_toast(&mut self, now: Instant) -> bool {
         let slot = match self {
             Self::None => return false,
@@ -221,6 +238,8 @@ struct ManagedDeck {
     active_page: usize,
     pressed_keys: Vec<bool>,
     held_virtual_keys: HashMap<u8, String>,
+    /// Per `(page_idx, key_idx)` selected bucket index for `AgentUsage` keys.
+    usage_bucket_cycle: HashMap<(usize, u8), usize>,
     screen: DeckScreen,
     keep_alive: KeepAliveState,
     dirty: DeckDirty,
@@ -238,6 +257,7 @@ impl ManagedDeck {
             active_page: 0,
             pressed_keys: vec![false; key_count],
             held_virtual_keys: HashMap::new(),
+            usage_bucket_cycle: HashMap::new(),
             screen,
             keep_alive,
             dirty: DeckDirty::All,
@@ -260,6 +280,49 @@ impl ManagedDeck {
         if self.screen.size().is_some() {
             self.dirty.mark_screen();
         }
+    }
+
+    fn effective_screen_layout(&self) -> ScreenLayout {
+        self.config.effective_screen(self.active_page)
+    }
+
+    /// Mark only live AI-agent widget keys on the current page (and the screen when showing
+    /// the `Agents` dashboard) dirty so agent telemetry updates never redraw unrelated keys.
+    fn mark_agent_widgets_dirty(&mut self) {
+        if let Some(page) = self.config.pages.get(self.active_page) {
+            for kc in &page.keys {
+                if matches!(
+                    kc.action,
+                    ActionConfig::AgentUsage { .. }
+                        | ActionConfig::AgentContext { .. }
+                        | ActionConfig::AgentFast { .. }
+                ) {
+                    self.dirty.mark_key(kc.key);
+                }
+            }
+        }
+        if self.effective_screen_layout() == ScreenLayout::Agents {
+            self.mark_screen_dirty();
+        }
+    }
+
+    fn bucket_index_for(&self, key_idx: u8) -> usize {
+        self.usage_bucket_cycle
+            .get(&(self.active_page, key_idx))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn cycle_usage_bucket(&mut self, key_idx: u8, cycle_len: usize) -> usize {
+        let len = cycle_len.max(1);
+        let entry = self
+            .usage_bucket_cycle
+            .entry((self.active_page, key_idx))
+            .or_insert(0);
+        *entry = (*entry + 1) % len;
+        let next = *entry;
+        self.mark_key_dirty(key_idx);
+        next
     }
 
     fn current_page_name(&self) -> String {
@@ -349,11 +412,13 @@ impl ManagedDeck {
     fn build_screen_model(
         &self,
         theme: &OmarchyTheme,
+        agents: &AgentStore,
         volume: (Option<u8>, bool),
         rgb_brightness: u8,
         now: Instant,
     ) -> ScreenModel {
         let notif = self.screen.active_toast(now);
+        let layout = self.effective_screen_layout();
 
         let page_name = self.current_page_name();
         let dials = self
@@ -384,13 +449,21 @@ impl ManagedDeck {
             })
             .collect();
 
+        let agent_rows = if layout == ScreenLayout::Agents {
+            build_dashboard_rows(agents, theme)
+        } else {
+            Vec::new()
+        };
+
         ScreenModel {
+            layout,
             page_name,
             page_accent: self.page_accent(theme),
             volume_percent: volume.0,
             muted: volume.1,
             notification: notif,
             dials,
+            agents: agent_rows,
         }
     }
 
@@ -398,6 +471,7 @@ impl ManagedDeck {
         &mut self,
         theme: &OmarchyTheme,
         fonts: &FontSet,
+        agents: &AgentStore,
         volume: (Option<u8>, bool),
         rgb_brightness: u8,
         now: Instant,
@@ -416,22 +490,14 @@ impl ManagedDeck {
             let page = self.config.pages.get(self.active_page);
             for key_idx in keys_to_draw {
                 let key_cfg = page.and_then(|p| p.keys.iter().find(|k| k.key == key_idx));
-                let custom_accent = key_cfg
-                    .and_then(|k| k.color.as_deref())
-                    .and_then(|c| theme.resolve_color(c).ok())
-                    .or(page_accent);
-                let model = KeyTileModel {
-                    label: key_cfg.map_or("", |k| k.label.as_str()),
-                    sublabel: key_cfg.and_then(|k| k.sublabel.as_deref()),
-                    icon_svg: key_cfg.and_then(|k| k.icon.as_deref()),
-                    accent_override: custom_accent,
-                    pressed: self
-                        .pressed_keys
-                        .get(usize::from(key_idx))
-                        .copied()
-                        .unwrap_or(false),
-                    active: false,
-                };
+                let bucket_idx = self.bucket_index_for(key_idx);
+                let resolved = resolve_key_tile(key_cfg, page_accent, bucket_idx, agents, theme);
+                let pressed = self
+                    .pressed_keys
+                    .get(usize::from(key_idx))
+                    .copied()
+                    .unwrap_or(false);
+                let model = resolved.as_model(pressed);
                 let pixmap = render_key_tile(spec.key_px, &model, theme, fonts);
                 match encode_for_deck(&pixmap, spec.encoding, JPEG_QUALITY) {
                     Ok(bytes) => {
@@ -447,7 +513,7 @@ impl ManagedDeck {
         }
 
         if draw_screen && let Some((sw, sh)) = self.screen.size() {
-            let screen_model = self.build_screen_model(theme, volume, rgb_brightness, now);
+            let screen_model = self.build_screen_model(theme, agents, volume, rgb_brightness, now);
             let pixmap = render_screen(sw, sh, &screen_model, theme, fonts);
             match encode_jpeg(&pixmap, JPEG_QUALITY) {
                 Ok(jpeg) => {
@@ -473,6 +539,8 @@ pub struct Daemon {
     fonts: Option<FontSet>,
     keypad: VirtualKeypad,
     volume: (Option<u8>, bool),
+    agents: AgentStore,
+    agent_alerts: LowAlertTracker,
 }
 
 impl Daemon {
@@ -568,6 +636,11 @@ impl Daemon {
 
         let compositor = RgbCompositor::new(&config.rgb, theme);
         let volume = read_system_volume();
+        let agent_paths = config.agent_paths();
+        let agent_watch_targets = agent_paths.watch_targets();
+        let agents = AgentStore::load(agent_paths);
+        let mut agent_alerts = LowAlertTracker::new();
+        agent_alerts.seed(&agents, config.agents.low_threshold);
 
         let mut daemon = Self {
             config_path: config_path.clone(),
@@ -579,6 +652,8 @@ impl Daemon {
             fonts,
             keypad: VirtualKeypad::new(),
             volume,
+            agents,
+            agent_alerts,
         };
 
         // Block SIGINT/SIGTERM/SIGHUP/SIGCHLD so signalfd handles clean shutdown,
@@ -599,6 +674,7 @@ impl Daemon {
             .context("failed to set socket nonblocking")?;
 
         let mut watcher = FileWatcher::new(&[theme_path, config_path])?;
+        let mut agent_watcher = AgentWatcher::new(&agent_watch_targets)?;
 
         eprintln!(
             "keel: listening on {} ({} rgb, {} decks, mode={:?}, brightness={}%)",
@@ -609,7 +685,7 @@ impl Daemon {
             daemon.compositor.brightness()
         );
 
-        let res = daemon.event_loop(&sigfd, &listener, &mut watcher);
+        let res = daemon.event_loop(&sigfd, &listener, &mut watcher, &mut agent_watcher);
         daemon.shutdown();
         let _ = fs::remove_file(&socket_path);
         res
@@ -620,16 +696,23 @@ impl Daemon {
         sigfd: &SignalFd,
         listener: &UnixListener,
         watcher: &mut FileWatcher,
+        agent_watcher: &mut AgentWatcher,
     ) -> Result<()> {
         loop {
             let now = Instant::now();
 
-            // Check per-deck minute ticks for screens that display a clock (skips touchstrips).
+            // Check per-deck minute ticks for screens that display a clock (also refreshes
+            // reset countdowns on the Agents dashboard).
             let cur_tick = current_clock_tick();
+            let mut ticked = false;
             for deck in &mut self.decks {
                 if deck.screen.tick_clock(cur_tick) {
                     deck.mark_screen_dirty();
+                    ticked = true;
                 }
+            }
+            if ticked && self.agents.refresh() {
+                self.on_agents_changed(now);
             }
 
             // Per-device Corsair Web Hub 60s yield backoff expiry (no cross-device starvation).
@@ -663,6 +746,7 @@ impl Daemon {
                     && let Err(err) = deck.render_and_flush(
                         self.compositor.theme(),
                         fonts,
+                        &self.agents,
                         self.volume,
                         self.compositor.brightness(),
                         now,
@@ -701,11 +785,21 @@ impl Daemon {
                 .map(|(idx, d)| (idx, d.device.fd()))
                 .collect();
 
-            let (sig_ready, ipc_ready, watch_ready, ready_decks, dead_decks, ready_rgb, dead_rgb) = {
-                let mut pollfds = Vec::with_capacity(3 + deck_fds.len() + rgb_monitors.len());
+            let (
+                sig_ready,
+                ipc_ready,
+                watch_ready,
+                agent_watch_ready,
+                ready_decks,
+                dead_decks,
+                ready_rgb,
+                dead_rgb,
+            ) = {
+                let mut pollfds = Vec::with_capacity(4 + deck_fds.len() + rgb_monitors.len());
                 pollfds.push(PollFd::new(sigfd.as_fd(), PollFlags::POLLIN));
                 pollfds.push(PollFd::new(listener.as_fd(), PollFlags::POLLIN));
                 pollfds.push(PollFd::new(watcher.as_fd(), PollFlags::POLLIN));
+                pollfds.push(PollFd::new(agent_watcher.as_fd(), PollFlags::POLLIN));
 
                 for &(_, fd) in &deck_fds {
                     // SAFETY: owned by `self.decks` which outlives `pollfds`.
@@ -727,8 +821,9 @@ impl Daemon {
                 let sig_ready = is_readable(&pollfds[0]);
                 let ipc_ready = is_readable(&pollfds[1]);
                 let watch_ready = is_readable(&pollfds[2]);
+                let agent_watch_ready = is_readable(&pollfds[3]);
 
-                let deck_base = 3;
+                let deck_base = 4;
                 let mut ready_decks = Vec::new();
                 let mut dead_decks = Vec::new();
                 for (i, &(idx, _)) in deck_fds.iter().enumerate() {
@@ -756,6 +851,7 @@ impl Daemon {
                     sig_ready,
                     ipc_ready,
                     watch_ready,
+                    agent_watch_ready,
                     ready_decks,
                     dead_decks,
                     ready_rgb,
@@ -772,7 +868,7 @@ impl Daemon {
                             return Ok(());
                         }
                         Ok(Signal::SIGHUP) => {
-                            if let Err(err) = self.reload_all(watcher) {
+                            if let Err(err) = self.reload_all(watcher, agent_watcher) {
                                 eprintln!("keel: reload error: {err:#}");
                             }
                         }
@@ -786,7 +882,7 @@ impl Daemon {
             if ipc_ready {
                 loop {
                     match listener.accept() {
-                        Ok((stream, _)) => self.handle_client(stream, watcher),
+                        Ok((stream, _)) => self.handle_client(stream, watcher, agent_watcher),
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                         Err(e) => {
                             eprintln!("keel: accept error: {e}");
@@ -799,9 +895,14 @@ impl Daemon {
             // 3. Omarchy theme & config changes
             if watch_ready
                 && watcher.drain_events()
-                && let Err(err) = self.reload_all(watcher)
+                && let Err(err) = self.reload_all(watcher, agent_watcher)
             {
                 eprintln!("keel: reload error: {err:#}");
+            }
+
+            // 3b. Omarchy agent usage / live context / fast-mode config changes (inotify)
+            if agent_watch_ready && agent_watcher.drain_events() && self.agents.refresh() {
+                self.on_agents_changed(Instant::now());
             }
 
             // 4. Stream Deck inputs (keys, dials, touchstrip) & clean disconnect detachment
@@ -899,7 +1000,7 @@ impl Daemon {
                                 .insert(key, kname.clone());
                         }
                     } else {
-                        self.execute_action(deck_idx, &action, 1, now);
+                        self.execute_action(deck_idx, Some(key), &action, 1, now);
                     }
                 }
             }
@@ -924,7 +1025,7 @@ impl Daemon {
                     .find(|d| d.dial == dial)
                     .and_then(|d| d.turn.clone());
                 if let Some(action) = action {
-                    self.execute_action(deck_idx, &action, i32::from(steps), now);
+                    self.execute_action(deck_idx, None, &action, i32::from(steps), now);
                 }
             }
             DeckEvent::DialPressed { dial } => {
@@ -935,7 +1036,7 @@ impl Daemon {
                     .find(|d| d.dial == dial)
                     .and_then(|d| d.press.clone());
                 if let Some(action) = action {
-                    self.execute_action(deck_idx, &action, 1, now);
+                    self.execute_action(deck_idx, None, &action, 1, now);
                 }
             }
             DeckEvent::DialReleased { .. } => {}
@@ -955,7 +1056,7 @@ impl Daemon {
                         .find(|d| d.dial == col)
                         .and_then(|d| d.press.clone());
                     if let Some(action) = action {
-                        self.execute_action(deck_idx, &action, 1, now);
+                        self.execute_action(deck_idx, None, &action, 1, now);
                     }
                 }
             }
@@ -968,7 +1069,14 @@ impl Daemon {
         }
     }
 
-    fn execute_action(&mut self, deck_idx: usize, action: &ActionConfig, steps: i32, now: Instant) {
+    fn execute_action(
+        &mut self,
+        deck_idx: usize,
+        source_key: Option<u8>,
+        action: &ActionConfig,
+        steps: i32,
+        now: Instant,
+    ) {
         match action {
             ActionConfig::None => {}
             ActionConfig::Exec { command } => spawn_shell(command),
@@ -1036,6 +1144,121 @@ impl Daemon {
                     }
                 }
             }
+            ActionConfig::AgentUsage { agent } => {
+                self.agents.refresh();
+                let snap = self.agents.get(agent);
+                let next_idx = if let Some(k) = source_key {
+                    self.decks[deck_idx].cycle_usage_bucket(k, snap.cycle_len())
+                } else {
+                    0
+                };
+                let (title, body) = format_usage_toast(&snap, next_idx);
+                if self.decks[deck_idx]
+                    .screen
+                    .show_toast(title, body, Duration::from_secs(3), now)
+                {
+                    self.decks[deck_idx].mark_screen_dirty();
+                }
+            }
+            ActionConfig::AgentContext { agent } => {
+                self.agents.refresh();
+                let snap = self.agents.get(agent);
+                self.decks[deck_idx].mark_agent_widgets_dirty();
+                let (title, body) = format_context_toast(&snap);
+                if self.decks[deck_idx]
+                    .screen
+                    .show_toast(title, body, Duration::from_secs(3), now)
+                {
+                    self.decks[deck_idx].mark_screen_dirty();
+                }
+            }
+            ActionConfig::AgentFast { agent } => match self.agents.toggle_fast_mode(agent) {
+                Ok(enabled) => {
+                    for d in &mut self.decks {
+                        d.mark_agent_widgets_dirty();
+                    }
+                    let snap = self.agents.get(agent);
+                    let title = format!("{} Fast Mode", snap.display_name);
+                    let body = if enabled {
+                        "ON (config updated)".to_string()
+                    } else {
+                        "OFF (config updated)".to_string()
+                    };
+                    if self.decks[deck_idx].screen.show_toast(
+                        title,
+                        body,
+                        Duration::from_secs(3),
+                        now,
+                    ) {
+                        self.decks[deck_idx].mark_screen_dirty();
+                    }
+                }
+                Err(err) => {
+                    eprintln!("keel: fast mode toggle failed for {agent}: {err}");
+                    if self.decks[deck_idx].screen.show_toast(
+                        "Fast Mode".to_string(),
+                        "Unsupported".to_string(),
+                        Duration::from_secs(2),
+                        now,
+                    ) {
+                        self.decks[deck_idx].mark_screen_dirty();
+                    }
+                }
+            },
+            ActionConfig::AgentRefresh { agent } => {
+                spawn_agent_refresh(agent.as_deref());
+                let body = agent
+                    .as_deref()
+                    .map_or_else(|| "All agents".to_string(), |a| format!("Agent: {a}"));
+                if self.decks[deck_idx].screen.show_toast(
+                    "Refreshing Usage".to_string(),
+                    body,
+                    Duration::from_secs(2),
+                    now,
+                ) {
+                    self.decks[deck_idx].mark_screen_dirty();
+                }
+            }
+            ActionConfig::AgentPanel => spawn_agent_panel(),
+            ActionConfig::AgentLaunch { agent } => spawn_agent_launch(agent),
+        }
+    }
+
+    fn on_agents_changed(&mut self, now: Instant) {
+        for d in &mut self.decks {
+            d.mark_agent_widgets_dirty();
+        }
+        if self.config.agents.rgb_alerts && self.config.agents.low_threshold > 0 {
+            let alerts = self
+                .agent_alerts
+                .evaluate(&self.agents, self.config.agents.low_threshold);
+            if let Some(alert) = alerts.first() {
+                let color = if alert.critical { "red" } else { "orange" };
+                let led_count = self.keyboard_led_count();
+                let _ = self.compositor.add_pulse(
+                    color,
+                    PulseStyle::Ripple,
+                    None,
+                    2.0,
+                    2.0,
+                    led_count,
+                    now,
+                );
+                let title = format!("{} {} Low", alert.agent_name, alert.metric);
+                let body = format!("{}% remaining", alert.remaining_pct);
+                for d in &mut self.decks {
+                    if d.effective_screen_layout() == ScreenLayout::Agents
+                        && d.screen.show_toast(
+                            title.clone(),
+                            body.clone(),
+                            Duration::from_secs(4),
+                            now,
+                        )
+                    {
+                        d.mark_screen_dirty();
+                    }
+                }
+            }
         }
     }
 
@@ -1092,10 +1315,19 @@ impl Daemon {
         }
     }
 
-    fn reload_all(&mut self, watcher: &mut FileWatcher) -> Result<()> {
+    fn reload_all(
+        &mut self,
+        watcher: &mut FileWatcher,
+        agent_watcher: &mut AgentWatcher,
+    ) -> Result<()> {
         let cfg = Config::load_or_default(&self.config_path)?;
         self.theme_path = cfg.theme_file();
         watcher.set_targets(&[self.theme_path.clone(), self.config_path.clone()]);
+        let agent_paths = cfg.agent_paths();
+        agent_watcher.set_targets(&agent_paths.watch_targets());
+        self.agents = AgentStore::load(agent_paths);
+        self.agent_alerts
+            .seed(&self.agents, cfg.agents.low_threshold);
         self.compositor.apply_config(&cfg.rgb);
         for deck in &mut self.decks {
             let new_cfg = cfg.deck_config_for(deck.device.spec().slug);
@@ -1150,7 +1382,12 @@ impl Daemon {
         self.detach_rgb_devices(disconnected);
     }
 
-    fn handle_client(&mut self, mut stream: UnixStream, watcher: &mut FileWatcher) {
+    fn handle_client(
+        &mut self,
+        mut stream: UnixStream,
+        watcher: &mut FileWatcher,
+        agent_watcher: &mut AgentWatcher,
+    ) {
         let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
         let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
         let mut line = String::new();
@@ -1158,7 +1395,7 @@ impl Daemon {
         let response = match read_res {
             Ok(0) => return,
             Ok(_) => match serde_json::from_str::<Request>(line.trim()) {
-                Ok(req) => self.dispatch(req, watcher),
+                Ok(req) => self.dispatch(req, watcher, agent_watcher),
                 Err(err) => Response::err(format!("invalid JSON request: {err}")),
             },
             Err(err) => Response::err(format!("read failed: {err}")),
@@ -1169,11 +1406,16 @@ impl Daemon {
         }
     }
 
-    fn dispatch(&mut self, req: Request, watcher: &mut FileWatcher) -> Response {
+    fn dispatch(
+        &mut self,
+        req: Request,
+        watcher: &mut FileWatcher,
+        agent_watcher: &mut AgentWatcher,
+    ) -> Response {
         let now = Instant::now();
         match req {
             Request::Status => Response::status(self.build_status()),
-            Request::Reload => match self.reload_all(watcher) {
+            Request::Reload => match self.reload_all(watcher, agent_watcher) {
                 Ok(()) => Response::ok_msg("reloaded config and Omarchy theme"),
                 Err(err) => Response::err(format!("reload failed: {err:#}")),
             },

@@ -22,6 +22,7 @@ Single stripped binary (~2.5 MB), zero C/Qt/libusb runtime dependencies, ~0% idl
   - Native media controls + OSD via `omarchy-shell -q media ...` (no `playerctl` required)
   - Physical-sink volume/mute + OSD via `omarchy-audio-output-volume`
   - Default launchers (`omarchy-launch-browser`, `omarchy-launch-terminal`, `omarchy-launch-files`, `omarchy-launch-tui`, `omarchy-capture-screenshot`, `omarchy-menu toggle theme`)
+  - Live **AI Agents** page (`Claude`, `Codex`, `Gemini / Agy`) reading Omarchy's `~/.local/state/omarchy/agents/usage/*.json` via `inotify` (zero redundant API polling): remaining session/weekly gauges (tap to cycle), context remaining, atomic Claude/Codex Fast Mode toggles, refresh/panel/launch keys, per-page OLED & touch-strip dashboards (`screen = "agents"`), and low-quota RGB pulse alerts
 - **Pure-Rust Stream Deck rendering:** Anti-aliased vector graphics (`tiny-skia`, `fontdue`, `resvg`) with JPEG (Gen2) and rotated 24-bit BMP (Mini Gen1) encoders, plus offline PNG preview (`keel preview`).
 - **Safe by construction:** Strictly volatile RGB live frames—no flash-write or onboard-profile-save opcodes exist in the codebase, and `keel` never grabs or intercepts keyboard input. Restores hardware lighting automatically on exit, `SIGINT`/`SIGTERM`, or if Corsair Web Hub opens the device (60s polite yield).
 - **Script & agent friendly:** Single binary CLI over `$XDG_RUNTIME_DIR/keel.sock` with `--json` output on every command.
@@ -114,7 +115,7 @@ Validate your config offline anytime:
 keel check
 ```
 
-See [docs/CONFIGURATION.md](docs/CONFIGURATION.md) for custom Stream Deck pages, dials, icons, and all 11 action types.
+See [docs/CONFIGURATION.md](docs/CONFIGURATION.md) for custom Stream Deck pages, per-page `screen` layouts, dials, icons, `[agents]` settings, and all 17 action types.
 
 ## CLI reference
 

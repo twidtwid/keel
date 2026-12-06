@@ -9,5 +9,7 @@ description = "Core RGB math, Omarchy theme parser, configuration, and device tr
 
 [dependencies]
 anyhow.workspace = true
+chrono.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 toml.workspace = true

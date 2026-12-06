@@ -52,6 +52,43 @@ pub struct OmarchyConfig {
     pub theme_file: Option<PathBuf>,
 }
 
+/// Optional settings for Omarchy AI agent usage, context, and low-quota RGB alerts.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AgentsConfig {
+    /// Override Omarchy agent usage JSON directory
+    /// (default: `$XDG_STATE_HOME/omarchy/agents/usage` or `~/.local/state/omarchy/agents/usage`).
+    pub usage_dir: Option<PathBuf>,
+    /// Override Claude live statusline JSON cache directory (default: `~/.cache/claude-touchbar`).
+    pub claude_status_dir: Option<PathBuf>,
+    /// Fire a one-shot RGB pulse when remaining quota or context crosses at/below this % (`0` disables).
+    pub low_threshold: u8,
+    /// Enable keyboard/dial RGB pulses on low-threshold crossings.
+    pub rgb_alerts: bool,
+}
+
+impl Default for AgentsConfig {
+    fn default() -> Self {
+        Self {
+            usage_dir: None,
+            claude_status_dir: None,
+            low_threshold: 20,
+            rgb_alerts: true,
+        }
+    }
+}
+
+/// Display layout for a Stream Deck page on devices with an LCD screen (e.g. Galleon 100 SD OLED
+/// or Stream Deck+ touch strip). When a page omits `screen`, it inherits page 1's screen layout
+/// (defaulting to `Default`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ScreenLayout {
+    #[default]
+    Default,
+    Agents,
+}
+
 /// Action executed when a Stream Deck key is pressed or a dial is turned/pressed.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
@@ -85,6 +122,31 @@ pub enum ActionConfig {
         step: i8,
     },
     WorkspaceStep,
+    /// Live AI agent usage gauge reading Omarchy's `~/.local/state/omarchy/agents/usage/<agent>.json`.
+    /// Tapping cycles between available limit buckets (Session / Weekly / Fable / Today's tokens).
+    AgentUsage {
+        agent: String,
+    },
+    /// Live AI agent context-window remaining gauge (`claude`, `codex`, `agy`).
+    /// Tapping shows a detailed model/token toast on decks with screens.
+    AgentContext {
+        agent: String,
+    },
+    /// Live Fast Mode toggle (`claude` `~/.claude/settings.json`, `codex` `~/.codex/config.toml`).
+    AgentFast {
+        agent: String,
+    },
+    /// Trigger `omarchy-agent-usage-update --limits-only` (optionally scoped to one agent).
+    AgentRefresh {
+        #[serde(default)]
+        agent: Option<String>,
+    },
+    /// Toggle Omarchy's native Agents bar panel (`omarchy-shell shell toggle omarchy.agents`).
+    AgentPanel,
+    /// Launch a coding agent in Omarchy's default terminal (`omarchy-agent --agent <agent>`).
+    AgentLaunch {
+        agent: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -108,6 +170,10 @@ pub struct PageConfig {
     pub name: String,
     #[serde(default)]
     pub color: Option<String>,
+    /// Optional display layout for this page. When omitted, inherits page 1's `screen`
+    /// (falling back to `ScreenLayout::Default`).
+    #[serde(default)]
+    pub screen: Option<ScreenLayout>,
     #[serde(default)]
     pub keys: Vec<KeyConfig>,
 }
@@ -143,11 +209,26 @@ impl Default for DeckConfig {
     }
 }
 
+impl DeckConfig {
+    /// Resolve the active screen layout for `page_idx`:
+    /// uses that page's explicit `screen` if supplied, otherwise inherits page 1's `screen`,
+    /// falling back to `ScreenLayout::Default`.
+    #[must_use]
+    pub fn effective_screen(&self, page_idx: usize) -> ScreenLayout {
+        self.pages
+            .get(page_idx)
+            .and_then(|p| p.screen)
+            .or_else(|| self.pages.first().and_then(|p| p.screen))
+            .unwrap_or_default()
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub rgb: RgbConfig,
     pub omarchy: OmarchyConfig,
+    pub agents: AgentsConfig,
     pub decks: BTreeMap<String, DeckConfig>,
 }
 
@@ -204,7 +285,20 @@ impl Config {
                 bail!("decks.{slug}.brightness must be between 0 and 100");
             }
         }
+        if self.agents.low_threshold > 100 {
+            bail!(
+                "agents.low_threshold must be between 0 and 100 (got {})",
+                self.agents.low_threshold
+            );
+        }
         Ok(())
+    }
+
+    #[must_use]
+    pub fn agent_paths(&self) -> crate::agents::AgentPaths {
+        let usage = self.agents.usage_dir.as_deref().map(expand_tilde);
+        let claude_status = self.agents.claude_status_dir.as_deref().map(expand_tilde);
+        crate::agents::AgentPaths::resolve(usage.as_deref(), claude_status.as_deref())
     }
 
     #[must_use]
@@ -261,6 +355,7 @@ fn builtin_deck_config(slug: &str) -> DeckConfig {
                 PageConfig {
                     name: "Media".to_string(),
                     color: None,
+                    screen: None,
                     keys: vec![
                         k(
                             0,
@@ -341,8 +436,103 @@ fn builtin_deck_config(slug: &str) -> DeckConfig {
                     ],
                 },
                 PageConfig {
+                    name: "Agents".to_string(),
+                    color: Some("#7dcfff".into()),
+                    screen: Some(ScreenLayout::Agents),
+                    keys: vec![
+                        k(
+                            0,
+                            "Claude",
+                            Some("Left"),
+                            ActionConfig::AgentUsage {
+                                agent: "claude".into(),
+                            },
+                        ),
+                        k(
+                            1,
+                            "Codex",
+                            Some("Left"),
+                            ActionConfig::AgentUsage {
+                                agent: "codex".into(),
+                            },
+                        ),
+                        k(
+                            2,
+                            "Gemini",
+                            Some("Left"),
+                            ActionConfig::AgentUsage {
+                                agent: "agy".into(),
+                            },
+                        ),
+                        k(
+                            3,
+                            "Claude",
+                            Some("Ctx"),
+                            ActionConfig::AgentContext {
+                                agent: "claude".into(),
+                            },
+                        ),
+                        k(
+                            4,
+                            "Codex",
+                            Some("Ctx"),
+                            ActionConfig::AgentContext {
+                                agent: "codex".into(),
+                            },
+                        ),
+                        k(
+                            5,
+                            "Claude",
+                            Some("Fast"),
+                            ActionConfig::AgentFast {
+                                agent: "claude".into(),
+                            },
+                        ),
+                        k(
+                            6,
+                            "Codex",
+                            Some("Fast"),
+                            ActionConfig::AgentFast {
+                                agent: "codex".into(),
+                            },
+                        ),
+                        k(
+                            7,
+                            "Refresh",
+                            Some("Usage"),
+                            ActionConfig::AgentRefresh { agent: None },
+                        ),
+                        k(8, "Agents", Some("Panel"), ActionConfig::AgentPanel),
+                        k(
+                            9,
+                            "Claude",
+                            Some("Open"),
+                            ActionConfig::AgentLaunch {
+                                agent: "claude".into(),
+                            },
+                        ),
+                        k(
+                            10,
+                            "Codex",
+                            Some("Open"),
+                            ActionConfig::AgentLaunch {
+                                agent: "codex".into(),
+                            },
+                        ),
+                        k(
+                            11,
+                            "Agy",
+                            Some("Open"),
+                            ActionConfig::AgentLaunch {
+                                agent: "agy".into(),
+                            },
+                        ),
+                    ],
+                },
+                PageConfig {
                     name: "Apps".to_string(),
                     color: Some("#449dab".into()),
+                    screen: None,
                     keys: vec![
                         k(
                             0,
@@ -447,6 +637,7 @@ fn builtin_deck_config(slug: &str) -> DeckConfig {
                 PageConfig {
                     name: "Numpad".to_string(),
                     color: Some("#9ece6a".into()),
+                    screen: None,
                     keys: vec![
                         k(0, "7", None, ActionConfig::Key { key: "kp7".into() }),
                         k(1, "8", None, ActionConfig::Key { key: "kp8".into() }),
@@ -504,6 +695,7 @@ fn builtin_deck_config(slug: &str) -> DeckConfig {
                 PageConfig {
                     name: "Omarchy".to_string(),
                     color: None,
+                    screen: None,
                     keys: vec![
                         k(
                             0,
@@ -573,8 +765,71 @@ fn builtin_deck_config(slug: &str) -> DeckConfig {
                     ],
                 },
                 PageConfig {
+                    name: "Agents".to_string(),
+                    color: Some("#7dcfff".into()),
+                    screen: Some(ScreenLayout::Agents),
+                    keys: vec![
+                        k(
+                            0,
+                            "Claude",
+                            Some("Left"),
+                            ActionConfig::AgentUsage {
+                                agent: "claude".into(),
+                            },
+                        ),
+                        k(
+                            1,
+                            "Codex",
+                            Some("Left"),
+                            ActionConfig::AgentUsage {
+                                agent: "codex".into(),
+                            },
+                        ),
+                        k(
+                            2,
+                            "Gemini",
+                            Some("Left"),
+                            ActionConfig::AgentUsage {
+                                agent: "agy".into(),
+                            },
+                        ),
+                        k(
+                            3,
+                            "Claude",
+                            Some("Ctx"),
+                            ActionConfig::AgentContext {
+                                agent: "claude".into(),
+                            },
+                        ),
+                        k(
+                            4,
+                            "Claude",
+                            Some("Fast"),
+                            ActionConfig::AgentFast {
+                                agent: "claude".into(),
+                            },
+                        ),
+                        k(
+                            5,
+                            "Codex",
+                            Some("Fast"),
+                            ActionConfig::AgentFast {
+                                agent: "codex".into(),
+                            },
+                        ),
+                        k(
+                            6,
+                            "Refresh",
+                            Some("Usage"),
+                            ActionConfig::AgentRefresh { agent: None },
+                        ),
+                        k(7, "Agents", Some("Panel"), ActionConfig::AgentPanel),
+                    ],
+                },
+                PageConfig {
                     name: "Apps".to_string(),
                     color: Some("#449dab".into()),
+                    screen: None,
                     keys: vec![
                         k(
                             0,
@@ -689,6 +944,7 @@ fn builtin_deck_config(slug: &str) -> DeckConfig {
                 PageConfig {
                     name: "Quick".to_string(),
                     color: None,
+                    screen: None,
                     keys: vec![
                         k(
                             0,
@@ -735,8 +991,64 @@ fn builtin_deck_config(slug: &str) -> DeckConfig {
                     ],
                 },
                 PageConfig {
+                    name: "Agents".to_string(),
+                    color: Some("#7dcfff".into()),
+                    screen: Some(ScreenLayout::Agents),
+                    keys: vec![
+                        k(
+                            0,
+                            "Claude",
+                            Some("Left"),
+                            ActionConfig::AgentUsage {
+                                agent: "claude".into(),
+                            },
+                        ),
+                        k(
+                            1,
+                            "Codex",
+                            Some("Left"),
+                            ActionConfig::AgentUsage {
+                                agent: "codex".into(),
+                            },
+                        ),
+                        k(
+                            2,
+                            "Gemini",
+                            Some("Left"),
+                            ActionConfig::AgentUsage {
+                                agent: "agy".into(),
+                            },
+                        ),
+                        k(
+                            3,
+                            "Claude",
+                            Some("Ctx"),
+                            ActionConfig::AgentContext {
+                                agent: "claude".into(),
+                            },
+                        ),
+                        k(
+                            4,
+                            "Claude",
+                            Some("Fast"),
+                            ActionConfig::AgentFast {
+                                agent: "claude".into(),
+                            },
+                        ),
+                        k(
+                            5,
+                            "Next",
+                            Some("Page"),
+                            ActionConfig::Page {
+                                target: "next".into(),
+                            },
+                        ),
+                    ],
+                },
+                PageConfig {
                     name: "Spaces".to_string(),
                     color: Some("#449dab".into()),
+                    screen: None,
                     keys: vec![
                         k(
                             0,
@@ -814,12 +1126,42 @@ mod tests {
         assert_eq!(cfg.rgb.mode, RgbMode::Theme);
         assert_eq!(cfg.rgb.style, ThemeStyle::Palette);
         assert!(cfg.validate().is_ok());
-        assert_eq!(cfg.deck_config_for("galleon-100-sd").pages.len(), 3);
+        assert_eq!(cfg.deck_config_for("galleon-100-sd").pages.len(), 4);
         assert_eq!(cfg.deck_config_for("stream-deck-plus").dials.len(), 4);
         assert_eq!(
             cfg.deck_config_for("stream-deck-mini").pages[0].keys.len(),
             6
         );
+    }
+
+    #[test]
+    fn effective_screen_uses_page_override_or_inherits_page_one() {
+        let deck = DeckConfig {
+            pages: vec![
+                PageConfig {
+                    name: "Home".into(),
+                    color: None,
+                    screen: Some(ScreenLayout::Agents),
+                    keys: Vec::new(),
+                },
+                PageConfig {
+                    name: "Tools".into(),
+                    color: None,
+                    screen: None,
+                    keys: Vec::new(),
+                },
+                PageConfig {
+                    name: "Clock".into(),
+                    color: None,
+                    screen: Some(ScreenLayout::Default),
+                    keys: Vec::new(),
+                },
+            ],
+            ..DeckConfig::default()
+        };
+        assert_eq!(deck.effective_screen(0), ScreenLayout::Agents);
+        assert_eq!(deck.effective_screen(1), ScreenLayout::Agents);
+        assert_eq!(deck.effective_screen(2), ScreenLayout::Default);
     }
 
     #[test]
@@ -846,7 +1188,7 @@ title = "Custom"
         assert_eq!(merged.brightness, 60);
         assert_eq!(merged.dials.len(), 1);
         assert_eq!(merged.dials[0].title, "Custom");
-        assert_eq!(merged.pages.len(), 2);
+        assert_eq!(merged.pages.len(), 3);
 
         let expanded = expand_tilde(Path::new("~/icons/test.svg"));
         assert!(!expanded.to_string_lossy().starts_with("~/"));

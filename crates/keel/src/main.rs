@@ -1,4 +1,5 @@
 mod actions;
+mod agents_ui;
 mod compositor;
 mod daemon;
 mod ipc;
@@ -6,8 +7,8 @@ mod watcher;
 
 use anyhow::{Context, Result, bail};
 use ipc::{KeyEffect, PulseStyle, Request, Response};
-use keel_core::{Config, OmarchyTheme, RgbMode, ThemeStyle};
-use keel_render::{DialHint, FontSet, KeyTileModel, ScreenModel, encode_png, render_deck_preview};
+use keel_core::{AgentStore, Config, OmarchyTheme, RgbMode, ThemeStyle};
+use keel_render::{DialHint, FontSet, ScreenModel, encode_png, render_deck_preview};
 use keel_streamdeck::ALL_DECKS;
 use pico_args::Arguments;
 use std::fs;
@@ -171,18 +172,22 @@ fn handle_preview(mut args: Arguments) -> Result<()> {
     let theme = OmarchyTheme::load(&cfg.theme_file()).unwrap_or_default();
     let fonts = FontSet::load_system()?;
     let deck_cfg = cfg.deck_config_for(spec.slug);
-    let page = match page_name {
+    let (page_idx, page) = match page_name {
         Some(ref name) => deck_cfg
             .pages
             .iter()
-            .find(|p| p.name.eq_ignore_ascii_case(name))
+            .enumerate()
+            .find(|(_, p)| p.name.eq_ignore_ascii_case(name))
             .ok_or_else(|| anyhow::anyhow!("unknown page '{name}'"))?,
         None => deck_cfg
             .pages
             .first()
+            .map(|p| (0, p))
             .ok_or_else(|| anyhow::anyhow!("deck has no pages"))?,
     };
 
+    let agents = AgentStore::load(cfg.agent_paths());
+    let layout = deck_cfg.effective_screen(page_idx);
     let page_accent = page
         .color
         .as_deref()
@@ -190,9 +195,11 @@ fn handle_preview(mut args: Arguments) -> Result<()> {
     let screen = ScreenModel {
         page_name: page.name.clone(),
         page_accent,
+        layout,
         volume_percent: Some(68),
         muted: false,
         notification: None,
+        agents: agents_ui::build_dashboard_rows(&agents, &theme),
         dials: deck_cfg
             .dials
             .iter()
@@ -210,21 +217,13 @@ fn handle_preview(mut args: Arguments) -> Result<()> {
             .collect(),
     };
 
-    let mut tiles = Vec::with_capacity(spec.key_count());
-    for i in 0..spec.key_count() as u8 {
-        let kc = page.keys.iter().find(|k| k.key == i);
-        tiles.push(KeyTileModel {
-            label: kc.map_or("", |k| k.label.as_str()),
-            sublabel: kc.and_then(|k| k.sublabel.as_deref()),
-            icon_svg: kc.and_then(|k| k.icon.as_deref()),
-            accent_override: kc
-                .and_then(|k| k.color.as_deref())
-                .and_then(|c| theme.resolve_color(c).ok())
-                .or(page_accent),
-            pressed: false,
-            active: false,
-        });
-    }
+    let resolved: Vec<agents_ui::ResolvedTile> = (0..spec.key_count() as u8)
+        .map(|i| {
+            let kc = page.keys.iter().find(|k| k.key == i);
+            agents_ui::resolve_key_tile(kc, page_accent, 0, &agents, &theme)
+        })
+        .collect();
+    let tiles: Vec<_> = resolved.iter().map(|t| t.as_model(false)).collect();
 
     let pm = render_deck_preview(spec, &screen, &tiles, &theme, &fonts);
     let png = encode_png(&pm)?;

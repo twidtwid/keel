@@ -1,12 +1,18 @@
+pub mod agents;
 pub mod color;
 pub mod config;
 pub mod device;
 pub mod theme;
 
+pub use agents::{
+    AgentContext, AgentLimitBucket, AgentPaths, AgentSnapshot, AgentStore, LowAlert,
+    LowAlertTracker, agent_logo_path, format_compact_tokens, normalize_agent_id, provider_accent,
+    short_agent_header, threshold_color,
+};
 pub use color::Rgb;
 pub use config::{
-    ActionConfig, Config, DeckConfig, DialConfig, KeyConfig, OmarchyConfig, PageConfig, RgbConfig,
-    RgbMode, ThemeStyle,
+    ActionConfig, AgentsConfig, Config, DeckConfig, DialConfig, KeyConfig, OmarchyConfig,
+    PageConfig, RgbConfig, RgbMode, ScreenLayout, ThemeStyle,
 };
 pub use device::{
     DeckDevice, DeckEvent, DeckSpec, DeviceId, HostControlState, ImageEncoding, RgbDevice, RgbKind,

@@ -1,8 +1,30 @@
-use crate::draw::{ThemeSurface, contrast_on, fill_rounded, rgb_to_color, stroke_rounded};
-use crate::font::{FontSet, draw_centered_text, measure_text};
-use keel_core::{OmarchyTheme, Rgb, ThemeMode};
+use crate::draw::{
+    ThemeSurface, contrast_on, draw_svg_box, fill_rounded, rgb_to_color, stroke_rounded,
+};
+use crate::font::{FontSet, draw_centered_text, draw_text, measure_text};
+use keel_core::{OmarchyTheme, Rgb, ThemeMode, threshold_color};
 use std::path::Path;
-use tiny_skia::{Pixmap, Transform};
+use tiny_skia::Pixmap;
+
+/// Optional rich dynamic widget rendered inside a Stream Deck key tile.
+#[derive(Debug, Clone)]
+pub enum TileWidget {
+    /// Live percentage gauge (e.g. AI agent remaining quota or context window).
+    Gauge {
+        header: String,
+        value: String,
+        percent: Option<u8>,
+        detail: String,
+        badge: Option<String>,
+    },
+    /// Live ON/OFF toggle tile (e.g. Fast Mode).
+    Toggle {
+        header: String,
+        title: String,
+        on: bool,
+        detail: Option<String>,
+    },
+}
 
 #[derive(Debug, Clone)]
 pub struct KeyTileModel<'a> {
@@ -12,6 +34,7 @@ pub struct KeyTileModel<'a> {
     pub accent_override: Option<Rgb>,
     pub pressed: bool,
     pub active: bool,
+    pub widget: Option<TileWidget>,
 }
 
 /// Render one square Stream Deck key tile (`160×160`, `120×120`, or `80×80`),
@@ -23,6 +46,43 @@ pub fn render_key_tile(
     theme: &OmarchyTheme,
     fonts: &FontSet,
 ) -> Pixmap {
+    if let Some(widget) = &model.widget {
+        return match widget {
+            TileWidget::Gauge {
+                header,
+                value,
+                percent,
+                detail,
+                badge,
+            } => render_gauge_tile(
+                size,
+                model,
+                header,
+                value,
+                *percent,
+                detail,
+                badge.as_deref(),
+                theme,
+                fonts,
+            ),
+            TileWidget::Toggle {
+                header,
+                title,
+                on,
+                detail,
+            } => render_toggle_tile(
+                size,
+                model,
+                header,
+                title,
+                *on,
+                detail.as_deref(),
+                theme,
+                fonts,
+            ),
+        };
+    }
+
     let s = u32::from(size.max(32));
     let sf = s as f32;
     let mut pixmap = Pixmap::new(s, s).expect("valid tile dimensions");
@@ -88,34 +148,12 @@ pub fn render_key_tile(
 
     // Optional SVG icon in the upper half
     let mut has_icon = false;
-    if let Some(svg_path) = model.icon_svg
-        && let Ok(svg_data) = std::fs::read(svg_path)
-        && let Ok(tree) = resvg::usvg::Tree::from_data(&svg_data, &resvg::usvg::Options::default())
-    {
-        let icon_px = (sf * 0.40).round() as u32;
-        if let Some(mut icon_pm) = Pixmap::new(icon_px, icon_px) {
-            let tree_size = tree.size();
-            let scale = (icon_px as f32 / tree_size.width().max(1.0))
-                .min(icon_px as f32 / tree_size.height().max(1.0));
-            let tx = (icon_px as f32 - tree_size.width() * scale) * 0.5;
-            let ty = (icon_px as f32 - tree_size.height() * scale) * 0.5;
-            resvg::render(
-                &tree,
-                Transform::from_scale(scale, scale).post_translate(tx, ty),
-                &mut icon_pm.as_mut(),
-            );
-            let dst_x = ((sf - icon_px as f32) * 0.5).round() as i32;
-            let dst_y = (sf * 0.17).round() as i32;
-            pixmap.draw_pixmap(
-                dst_x,
-                dst_y,
-                icon_pm.as_ref(),
-                &tiny_skia::PixmapPaint::default(),
-                Transform::identity(),
-                None,
-            );
-            has_icon = true;
-        }
+    if let Some(svg_path) = model.icon_svg {
+        let has_sub = model.sublabel.is_some_and(|s| !s.is_empty());
+        let icon_px = (sf * if has_sub { 0.31 } else { 0.36 }).round() as u32;
+        let dst_x = ((sf - icon_px as f32) * 0.5).round() as i32;
+        let dst_y = (sf * if has_sub { 0.175 } else { 0.19 }).round() as i32;
+        has_icon = draw_svg_box(&mut pixmap, svg_path, dst_x, dst_y, icon_px);
     }
 
     // Label text (auto-fitted, optionally wrapped across 2 lines)
@@ -143,8 +181,12 @@ pub fn render_key_tile(
 
         let line_h = font_size * 1.18;
         let center_y = if has_icon {
-            sf * 0.77
-        } else if model.sublabel.is_some() {
+            if model.sublabel.is_some_and(|s| !s.is_empty()) {
+                sf * 0.65
+            } else {
+                sf * 0.77
+            }
+        } else if model.sublabel.is_some_and(|s| !s.is_empty()) {
             sf * 0.49
         } else {
             sf * 0.55
@@ -194,7 +236,7 @@ pub fn render_key_tile(
             sub_size,
             sub,
             sf * 0.5,
-            sf * 0.84,
+            sf * 0.85,
             if theme.mode == ThemeMode::Light && !model.pressed {
                 theme.foreground
             } else {
@@ -202,6 +244,351 @@ pub fn render_key_tile(
             },
         );
     }
+
+    pixmap
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_gauge_tile(
+    size: u16,
+    model: &KeyTileModel<'_>,
+    header: &str,
+    value: &str,
+    percent: Option<u8>,
+    detail: &str,
+    badge: Option<&str>,
+    theme: &OmarchyTheme,
+    fonts: &FontSet,
+) -> Pixmap {
+    let s = u32::from(size.max(32));
+    let sf = s as f32;
+    let mut pixmap = Pixmap::new(s, s).expect("valid tile dimensions");
+
+    let surface = ThemeSurface::from_theme(theme);
+    let base_accent = model.accent_override.unwrap_or(theme.accent);
+    let gauge_color = percent.map_or(surface.muted, |p| {
+        threshold_color(p, base_accent, theme.yellow, theme.red)
+    });
+    let card_bg = if model.pressed {
+        base_accent
+    } else {
+        surface.panel
+    };
+    let fg = if model.pressed {
+        contrast_on(base_accent)
+    } else {
+        surface.fg
+    };
+    let muted = if model.pressed {
+        contrast_on(base_accent)
+    } else {
+        surface.muted
+    };
+
+    pixmap.fill(rgb_to_color(surface.bg));
+
+    let pad = (sf * 0.055).max(3.0);
+    let radius = (sf * 0.14).max(6.0);
+    let card_w = sf - pad * 2.0;
+    fill_rounded(&mut pixmap, pad, pad, card_w, card_w, radius, card_bg);
+    stroke_rounded(
+        &mut pixmap,
+        (pad, pad, card_w, card_w),
+        radius,
+        if model.pressed {
+            base_accent
+        } else {
+            gauge_color.lerp(surface.panel, 0.25)
+        },
+        (sf * 0.02).max(1.5),
+    );
+
+    // Top header row: provider logo (left) + header text
+    let header_size = (sf * 0.115).max(8.5);
+    let header_y = pad + sf * 0.17;
+    let icon_px = (sf * 0.155).round() as u32;
+    let header_w = measure_text(&fonts.bold, header_size, header);
+    let gap = sf * 0.04;
+    let mut drew_icon = false;
+    if let Some(svg_path) = model.icon_svg
+        && size >= 80
+    {
+        let total_w = icon_px as f32 + gap + header_w;
+        let start_x = (sf - total_w) * 0.5;
+        let icon_y = (header_y - icon_px as f32 * 0.82).round() as i32;
+        drew_icon = draw_svg_box(
+            &mut pixmap,
+            svg_path,
+            start_x.round() as i32,
+            icon_y,
+            icon_px,
+        );
+        if drew_icon {
+            draw_text(
+                &mut pixmap,
+                &fonts.bold,
+                header_size,
+                header,
+                start_x + icon_px as f32 + gap,
+                header_y,
+                if model.pressed { fg } else { base_accent },
+            );
+        }
+    }
+    if !drew_icon {
+        draw_centered_text(
+            &mut pixmap,
+            &fonts.bold,
+            header_size,
+            header,
+            sf * 0.5,
+            header_y,
+            if model.pressed { fg } else { base_accent },
+        );
+    }
+
+    // Center hero value (e.g. "81%" or "AUTH" or "NO DATA")
+    let max_w = card_w - sf * 0.14;
+    let mut val_size = if value.chars().count() <= 4 {
+        sf * 0.295
+    } else if value.chars().count() <= 6 {
+        sf * 0.21
+    } else {
+        sf * 0.165
+    };
+    let val_w = measure_text(&fonts.bold, val_size, value);
+    if val_w > max_w && val_w > 1.0 {
+        val_size *= max_w / val_w;
+    }
+    let val_y = if percent.is_some() {
+        sf * 0.55
+    } else {
+        sf * 0.59
+    };
+    let val_color = if percent.is_some() { fg } else { muted };
+    draw_centered_text(
+        &mut pixmap,
+        &fonts.bold,
+        val_size.max(10.0),
+        value,
+        sf * 0.5,
+        val_y,
+        val_color,
+    );
+
+    // Horizontal progress bar
+    if let Some(pct) = percent {
+        let bar_x = pad + sf * 0.095;
+        let bar_w = card_w - sf * 0.19;
+        let bar_h = (sf * 0.068).max(5.0);
+        let bar_y = sf * 0.65;
+        let track_color = if model.pressed {
+            contrast_on(base_accent).lerp(base_accent, 0.72)
+        } else {
+            surface.bg.lerp(surface.panel, 0.35)
+        };
+        fill_rounded(
+            &mut pixmap,
+            bar_x,
+            bar_y,
+            bar_w,
+            bar_h,
+            bar_h * 0.5,
+            track_color,
+        );
+        if pct > 0 {
+            let fill_w = (bar_w * (f32::from(pct.min(100)) / 100.0)).max(bar_h);
+            fill_rounded(
+                &mut pixmap,
+                bar_x,
+                bar_y,
+                fill_w.min(bar_w),
+                bar_h,
+                bar_h * 0.5,
+                if model.pressed { fg } else { gauge_color },
+            );
+        }
+    }
+
+    // Bottom detail line (or stale/status badge)
+    let footer = match badge {
+        Some(b) if !b.is_empty() && detail.is_empty() => b.to_string(),
+        Some(b) if !b.is_empty() => format!("{detail} · {b}"),
+        _ => detail.to_string(),
+    };
+    if !footer.is_empty() {
+        let mut foot_size = (sf * 0.105).max(8.0);
+        let fw = measure_text(&fonts.regular, foot_size, &footer);
+        if fw > max_w && fw > 1.0 {
+            foot_size *= max_w / fw;
+        }
+        draw_centered_text(
+            &mut pixmap,
+            &fonts.regular,
+            foot_size.max(6.0),
+            &footer,
+            sf * 0.5,
+            sf * 0.86,
+            if badge.is_some() && !model.pressed {
+                theme.yellow
+            } else if theme.mode == ThemeMode::Light && !model.pressed {
+                theme.foreground
+            } else {
+                muted
+            },
+        );
+    }
+
+    pixmap
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_toggle_tile(
+    size: u16,
+    model: &KeyTileModel<'_>,
+    header: &str,
+    title: &str,
+    on: bool,
+    detail: Option<&str>,
+    theme: &OmarchyTheme,
+    fonts: &FontSet,
+) -> Pixmap {
+    let s = u32::from(size.max(32));
+    let sf = s as f32;
+    let mut pixmap = Pixmap::new(s, s).expect("valid tile dimensions");
+
+    let surface = ThemeSurface::from_theme(theme);
+    let accent = model.accent_override.unwrap_or(theme.accent);
+    let card_bg = if model.pressed {
+        accent
+    } else if on {
+        surface.panel.lerp(accent, 0.24)
+    } else {
+        surface.panel
+    };
+    let fg = if model.pressed {
+        contrast_on(accent)
+    } else {
+        surface.fg
+    };
+    let muted = if model.pressed {
+        contrast_on(accent)
+    } else {
+        surface.muted
+    };
+
+    pixmap.fill(rgb_to_color(surface.bg));
+
+    let pad = (sf * 0.055).max(3.0);
+    let radius = (sf * 0.14).max(6.0);
+    let card_w = sf - pad * 2.0;
+    fill_rounded(&mut pixmap, pad, pad, card_w, card_w, radius, card_bg);
+    stroke_rounded(
+        &mut pixmap,
+        (pad, pad, card_w, card_w),
+        radius,
+        if model.pressed || on {
+            accent
+        } else {
+            theme.muted.lerp(surface.panel, 0.45)
+        },
+        (sf * if on { 0.026 } else { 0.018 }).max(1.5),
+    );
+
+    // Header row with provider logo
+    let header_size = (sf * 0.11).max(8.5);
+    let header_y = pad + sf * 0.17;
+    let icon_px = (sf * 0.15).round() as u32;
+    let header_w = measure_text(&fonts.bold, header_size, header);
+    let gap = sf * 0.04;
+    let mut drew_icon = false;
+    if let Some(svg_path) = model.icon_svg
+        && size >= 80
+    {
+        let total_w = icon_px as f32 + gap + header_w;
+        let start_x = (sf - total_w) * 0.5;
+        let icon_y = (header_y - icon_px as f32 * 0.82).round() as i32;
+        drew_icon = draw_svg_box(
+            &mut pixmap,
+            svg_path,
+            start_x.round() as i32,
+            icon_y,
+            icon_px,
+        );
+        if drew_icon {
+            draw_text(
+                &mut pixmap,
+                &fonts.bold,
+                header_size,
+                header,
+                start_x + icon_px as f32 + gap,
+                header_y,
+                if model.pressed { fg } else { accent },
+            );
+        }
+    }
+    if !drew_icon {
+        draw_centered_text(
+            &mut pixmap,
+            &fonts.bold,
+            header_size,
+            header,
+            sf * 0.5,
+            header_y,
+            if model.pressed { fg } else { accent },
+        );
+    }
+
+    // Center title ("FAST")
+    let title_size = (sf * 0.21).max(11.0);
+    draw_centered_text(
+        &mut pixmap,
+        &fonts.bold,
+        title_size,
+        title,
+        sf * 0.5,
+        sf * 0.53,
+        fg,
+    );
+
+    // Bottom ON/OFF pill
+    let pill_text = detail.unwrap_or(if on { "ON" } else { "OFF" });
+    let pill_w = sf * 0.46;
+    let pill_h = (sf * 0.19).max(14.0);
+    let pill_x = (sf - pill_w) * 0.5;
+    let pill_y = sf * 0.67;
+    let pill_bg = if model.pressed {
+        contrast_on(accent)
+    } else if on {
+        accent
+    } else {
+        surface.bg.lerp(surface.panel, 0.35)
+    };
+    let pill_fg = if model.pressed {
+        accent
+    } else if on {
+        contrast_on(accent)
+    } else {
+        muted
+    };
+    fill_rounded(
+        &mut pixmap,
+        pill_x,
+        pill_y,
+        pill_w,
+        pill_h,
+        pill_h * 0.5,
+        pill_bg,
+    );
+    draw_centered_text(
+        &mut pixmap,
+        &fonts.bold,
+        (sf * 0.115).max(8.5),
+        pill_text,
+        sf * 0.5,
+        pill_y + pill_h * 0.72,
+        pill_fg,
+    );
 
     pixmap
 }

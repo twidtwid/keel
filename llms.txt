@@ -95,8 +95,8 @@ After `keel.service` is running cleanly, briefly ask the user if they want any o
    - **macOS:** Use *System Settings → Keyboard → Keyboard Shortcuts → Modifier Keys* (macOS stores per-keyboard swaps by USB ID).
 2. **RGB mode, style, and brightness:**
    `keel rgb set theme --style palette|gradient|duotone|accent`, `keel rgb set '#rrggbb'`, `keel rgb set onboard`, or `keel rgb brightness <up|down|+N|-N|0..100>`.
-3. **Stream Deck pages, dials, and icons:**
-   Edit `~/.config/keel/config.toml` (see `docs/CONFIGURATION.md`), validate with `keel check`, and verify layouts visually with `keel preview --device <slug> --out /tmp/preview.png` before or after hot-reload.
+3. **Stream Deck pages, per-page screens, dials, and AI agent telemetry:**
+   All three decks include a built-in `Agents` page (`Claude`, `Codex`, `Gemini / Agy` usage, context remaining, Fast Mode toggles, refresh, panel toggle, and launchers) powered via `inotify` from Omarchy's `~/.local/state/omarchy/agents/usage/*.json` with a live OLED/touch-strip dashboard (`screen = "agents"`). Pages that omit `screen` inherit page 1's `screen`. Edit `~/.config/keel/config.toml` (see `docs/CONFIGURATION.md`), validate with `keel check`, and verify layouts visually with `keel preview --device <slug> [--page Agents] --out /tmp/preview.png` before or after hot-reload.
 4. **Hyprland keybindings (`~/.config/hypr/bindings.lua`):**
    Use `~/.local/bin/keel` (full path, since Hyprland non-login shells may not include `~/.local/bin` in `PATH`) for manual source installs, or `keel` if installed in `/usr/bin`. Example:
    ```lua

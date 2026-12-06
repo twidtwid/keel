@@ -571,6 +571,35 @@ pub fn spawn_media(command: &str) {
     spawn_detached(cmd);
 }
 
+/// Trigger Omarchy's own agent usage collector (`omarchy-agent-usage-update --limits-only`),
+/// optionally scoped to a single agent ID.
+pub fn spawn_agent_refresh(agent: Option<&str>) {
+    let mut cmd = Command::new("omarchy-agent-usage-update");
+    cmd.arg("--limits-only");
+    if let Some(id) = agent.filter(|s| !s.trim().is_empty()) {
+        cmd.arg(id.trim());
+    }
+    spawn_detached(cmd);
+}
+
+/// Toggle Omarchy's native Agents bar panel.
+pub fn spawn_agent_panel() {
+    let mut cmd = Command::new("omarchy-shell");
+    cmd.args(["shell", "toggle", "omarchy.agents"]);
+    spawn_detached(cmd);
+}
+
+/// Launch a coding agent in Omarchy's default terminal (`omarchy-agent --agent <id>`).
+pub fn spawn_agent_launch(agent: &str) {
+    let id = agent.trim();
+    if id.is_empty() {
+        return;
+    }
+    let mut cmd = Command::new("omarchy-agent");
+    cmd.args(["--agent", id]);
+    spawn_detached(cmd);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -33,13 +33,27 @@ dial_rings = true
 # Override path to Omarchy's active colors.toml (optional; auto-detected by default)
 # theme_file = "~/.local/state/omarchy/current/theme/colors.toml"
 
+[agents]
+# Live AI agent telemetry reads Omarchy's ~/.local/state/omarchy/agents/usage/*.json via inotify
+# (zero redundant API polling). Optional overrides:
+# usage_dir = "~/.local/state/omarchy/agents/usage"
+# claude_status_dir = "~/.cache/claude-touchbar"
+# Fire a one-shot RGB pulse when remaining quota or context crosses at/below this % (0 disables)
+low_threshold = 20
+rgb_alerts = true
+
 # Optional per-deck overrides (galleon-100-sd, stream-deck-plus, stream-deck-mini).
 # Custom `pages` and `dials` merge independently over built-in Omarchy defaults.
-# Full schema and all 11 action types: docs/CONFIGURATION.md
+# Each page may set `screen = "default" | "agents"`; omitting `screen` inherits page 1's `screen`.
+# Full schema and all 17 action types: docs/CONFIGURATION.md
 #
 # [decks.galleon-100-sd]
 # enabled = true
 # brightness = 80
+#
+# [[decks.galleon-100-sd.pages]]
+# name = "Agents"
+# screen = "agents"
 #
 # [[decks.galleon-100-sd.dials]]
 # dial = 0

@@ -35,6 +35,19 @@ Keep key assignments at **factory defaults** in Corsair Web Hub. While Corsair B
 theme_file = "~/.local/state/omarchy/current/theme/colors.toml"
 ```
 
+## `[agents]`
+
+Reads live AI agent usage directly from Omarchy's agent usage cache (`~/.local/state/omarchy/agents/usage/{claude,codex,agy}.json`) via `inotify`—no redundant API polling or stored credentials—plus live context remaining from Claude statusline JSON (`~/.cache/claude-touchbar/`) and Codex session transcripts (`~/.codex/sessions/`).
+
+```toml
+[agents]
+# Optional directory overrides (auto-detected by default)
+# usage_dir = "~/.local/state/omarchy/agents/usage"
+# claude_status_dir = "~/.cache/claude-touchbar"
+low_threshold = 20    # fire one-shot RGB pulse when remaining quota/context crosses <= N% (0 disables)
+rgb_alerts = true     # pulse keyboard & dial rings on low-threshold crossing (hysteresis +5%, skipped on boot)
+```
+
 ## `[decks.<slug>]`
 
 Supported slugs: `galleon-100-sd`, `stream-deck-plus`, `stream-deck-mini`.
@@ -49,6 +62,7 @@ brightness = 80       # 0..=100 (hot-reloaded)
 [[decks.galleon-100-sd.pages]]
 name = "Work"
 color = "#7aa2f7"     # optional page accent override (#rrggbb or theme color name)
+screen = "default"    # optional per-page screen layout: "default" | "agents" (omitting inherits page 1's `screen`)
 
   [[decks.galleon-100-sd.pages.keys]]
   key = 0             # 0-based index (left-to-right, top-to-bottom)
@@ -80,8 +94,14 @@ press = { type = "rgb", command = "pulse", color = "green" }
 | `page` | `target` | Switch deck page (`"next"`, `"prev"`, `"step"`, or page name) |
 | `rgb` | `command`, optional `color` | Trigger RGB action (`"pulse"`, `"theme"`, `"onboard"`, `"solid"`, `"clear"`) |
 | `rgb-brightness` | `step` (`i8`) | Adjust master RGB brightness (`0..=100`) |
+| `agent-usage` | `agent` (`"claude"`, `"codex"`, `"agy"`) | Live remaining-quota gauge from Omarchy's usage cache; tapping cycles buckets (Session → Weekly → Fable → Today's tokens) and shows a toast |
+| `agent-context` | `agent` (`"claude"`, `"codex"`, `"agy"`) | Live remaining context-window gauge (`~/.cache/claude-touchbar/` for Claude, `~/.codex/sessions/` for Codex); tapping shows a detailed token/model toast |
+| `agent-fast` | `agent` (`"claude"`, `"codex"`) | Live `ON`/`OFF` Fast Mode toggle atomically editing `~/.claude/settings.json` (`fastMode`) or `~/.codex/config.toml` (`service_tier = "fast"`) while preserving all other settings |
+| `agent-refresh` | optional `agent` | Run `omarchy-agent-usage-update --limits-only` (optionally scoped to one agent) |
+| `agent-panel` | — | Toggle Omarchy's native Agents bar panel (`omarchy-shell shell toggle omarchy.agents`) |
+| `agent-launch` | `agent` (`"claude"`, `"codex"`, `"agy"`) | Launch the coding agent via `omarchy-agent --agent <agent>` |
 
 ## Hot-reload vs restart
 
-- **Hot-reloaded immediately:** `rgb.mode`, `rgb.style`, `rgb.color`, `rgb.brightness`, `omarchy.theme_file`, `decks.<slug>.brightness`, `decks.<slug>.pages`, `decks.<slug>.dials`, and live Omarchy theme changes.
+- **Hot-reloaded immediately:** `rgb.mode`, `rgb.style`, `rgb.color`, `rgb.brightness`, `omarchy.theme_file`, `agents.*`, `decks.<slug>.brightness`, `decks.<slug>.pages` (including `screen`), `decks.<slug>.dials`, and live Omarchy theme & agent usage changes.
 - **Requires `systemctl --user restart keel.service`:** `rgb.dial_rings` and `decks.<slug>.enabled` (hardware discovery runs at startup).

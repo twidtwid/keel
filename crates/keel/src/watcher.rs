@@ -129,6 +129,100 @@ fn nearest_existing_dir(path: &Path) -> PathBuf {
     cur
 }
 
+/// Event-driven `inotify` watcher for Omarchy's agent usage JSON directory, live statusline
+/// JSON directories, and Claude/Codex fast-mode config files (zero busy polling).
+pub struct AgentWatcher {
+    inotify: Inotify,
+    targets: Vec<PathBuf>,
+    active_wds: Vec<WatchDescriptor>,
+}
+
+impl AgentWatcher {
+    pub fn new(targets: &[PathBuf]) -> Result<Self> {
+        let inotify = Inotify::init(InitFlags::IN_NONBLOCK | InitFlags::IN_CLOEXEC)
+            .context("failed to initialize agent inotify")?;
+        let mut w = Self {
+            inotify,
+            targets: targets.to_vec(),
+            active_wds: Vec::new(),
+        };
+        w.arm_all();
+        Ok(w)
+    }
+
+    pub fn set_targets(&mut self, targets: &[PathBuf]) {
+        if self.targets != targets {
+            self.targets = targets.to_vec();
+            self.arm_all();
+        }
+    }
+
+    pub fn as_fd(&self) -> BorrowedFd<'_> {
+        self.inotify.as_fd()
+    }
+
+    pub fn arm_all(&mut self) {
+        for wd in self.active_wds.drain(..) {
+            let _ = self.inotify.rm_watch(wd);
+        }
+        let flags = AddWatchFlags::IN_CLOSE_WRITE
+            | AddWatchFlags::IN_MOVED_TO
+            | AddWatchFlags::IN_CREATE
+            | AddWatchFlags::IN_DELETE;
+
+        let mut dirs = Vec::new();
+        for target in &self.targets {
+            if target.is_dir() {
+                dirs.push(target.clone());
+            } else if let Some(parent) = target.parent() {
+                dirs.push(nearest_existing_dir(parent));
+            }
+        }
+        dirs.sort();
+        dirs.dedup();
+        for dir in dirs {
+            if let Ok(wd) = self.inotify.add_watch(&dir, flags) {
+                self.active_wds.push(wd);
+            }
+        }
+    }
+
+    /// Drain pending inotify events. Returns `true` if any `.json` / `.toml` file or watched
+    /// directory changed (ignoring temp `.tmp`/`.lock` files).
+    pub fn drain_events(&mut self) -> bool {
+        let mut relevant = false;
+        let mut saw_dir_create = false;
+        while let Ok(events) = self.inotify.read_events() {
+            if events.is_empty() {
+                break;
+            }
+            for ev in events {
+                match ev.name.as_ref().and_then(|n| n.to_str()) {
+                    None => relevant = true,
+                    Some(name) if name.starts_with('.') || name.ends_with(".lock") => {}
+                    Some(name)
+                        if name.ends_with(".json")
+                            || name.ends_with(".toml")
+                            || name == "usage"
+                            || name == "agents"
+                            || name == "claude-touchbar" =>
+                    {
+                        relevant = true;
+                        if !name.contains('.') {
+                            saw_dir_create = true;
+                        }
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        if saw_dir_create {
+            self.arm_all();
+        }
+        relevant
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

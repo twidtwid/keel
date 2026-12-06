@@ -6,5 +6,8 @@ pub mod tile;
 
 pub use encode::{encode_for_deck, encode_jpeg, encode_mini_bmp, encode_png};
 pub use font::FontSet;
-pub use screen::{DialHint, ScreenModel, render_deck_preview, render_screen, screen_shows_clock};
-pub use tile::{KeyTileModel, render_key_tile};
+pub use screen::{
+    AgentDashboardRow, DialHint, ScreenModel, render_deck_preview, render_screen,
+    screen_shows_clock,
+};
+pub use tile::{KeyTileModel, TileWidget, render_key_tile};

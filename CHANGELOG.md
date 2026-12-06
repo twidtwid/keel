@@ -7,6 +7,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Added
+- Built-in **AI Agents** Stream Deck page (`Claude`, `Codex`, `Gemini / Agy`) across Galleon 100 SD, Stream Deck+, and Stream Deck Mini reading Omarchy's `~/.local/state/omarchy/agents/usage/*.json` via `inotify` (zero redundant API polling), with live remaining-quota gauges (tap to cycle buckets), context-window gauges, atomic Claude/Codex Fast Mode toggles, `omarchy-agent-usage-update` refresh, Agents panel toggle, agent launchers, and hysteresis low-quota/context RGB pulse alerts (`[agents]`).
+- Per-page display layout configuration (`PageConfig.screen = "default" | "agents"`, inheriting page 1's `screen` when omitted) with a live 3-row AI Agents OLED dashboard on Galleon 100 SD and a 4-column telemetry touch strip on Stream Deck+.
 - `keel rgb brightness <up|down|+N|-N|0..100> [STEP]` CLI and IPC command for stepping or setting keyboard and LampArray brightness from keybindings and scripts.
 - LLM/agent install and Omarchy desktop setup guides (`llms.txt`, `CLAUDE.md`, expanded `AGENTS.md`, and `.agents/skills/keel/SKILL.md`).
 - GitHub social preview card (`assets/social-preview.html` / `assets/social-preview.png`), offline Stream Deck preview gallery (`assets/decks/`), and `CODE_OF_CONDUCT.md`.
