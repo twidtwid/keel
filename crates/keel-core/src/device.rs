@@ -2,6 +2,7 @@ use crate::Rgb;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::os::fd::RawFd;
+use std::time::Instant;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct DeviceId(pub String);
@@ -54,6 +55,11 @@ pub trait RgbDevice {
     /// host took over the device and we yielded control.
     fn check_yield(&mut self) -> Result<bool> {
         Ok(false)
+    }
+
+    /// Optional deadline when a yielded device is ready to re-acquire host control.
+    fn yield_until(&self) -> Option<Instant> {
+        None
     }
 }
 
@@ -123,7 +129,7 @@ pub enum DeckEvent {
     },
 }
 
-/// Hardware-agnostic Stream Deck controller interface (wired up in Phase 2).
+/// Hardware-agnostic Stream Deck controller interface.
 pub trait DeckDevice {
     fn spec(&self) -> &'static DeckSpec;
     fn serial(&self) -> Option<&str>;

@@ -1,8 +1,9 @@
+use crate::draw::{ThemeSurface, contrast_on, fill_rounded, rgb_to_color, stroke_rounded};
 use crate::font::{FontSet, draw_centered_text, draw_text, measure_text};
-use crate::tile::{KeyTileModel, contrast_on, render_key_tile, rgb_to_color, rounded_rect};
+use crate::tile::{KeyTileModel, render_key_tile};
 use chrono::Local;
 use keel_core::{DeckSpec, OmarchyTheme, Rgb};
-use tiny_skia::{FillRule, Paint, Pixmap, Stroke, Transform};
+use tiny_skia::{Pixmap, Transform};
 
 #[derive(Debug, Clone)]
 pub struct DialHint {
@@ -21,6 +22,13 @@ pub struct ScreenModel {
     pub dials: Vec<DialHint>,
 }
 
+/// Returns `true` if a screen of `(width, height)` uses the tall layout with a live clock
+/// (e.g. Galleon 100 SD 720×384) rather than a wide touchstrip HUD (e.g. Stream Deck+ 800×100).
+#[must_use]
+pub const fn screen_shows_clock(width: u16, height: u16) -> bool {
+    (width as u32) < (height as u32) * 4
+}
+
 /// Render the LCD display for any Stream Deck with a screen:
 ///   - Wide touchstrip (e.g. Stream Deck+ 800×100): 4-column dial HUD
 ///   - Tall display (e.g. Corsair Galleon 100 SD 720×384): Omarchy clock, page pill, volume bar & dial hints
@@ -32,10 +40,10 @@ pub fn render_screen(
     theme: &OmarchyTheme,
     fonts: &FontSet,
 ) -> Pixmap {
-    if u32::from(width) >= u32::from(height) * 4 {
-        render_touchstrip(width, height, model, theme, fonts)
-    } else {
+    if screen_shows_clock(width, height) {
         render_tall_screen(width, height, model, theme, fonts)
+    } else {
+        render_touchstrip(width, height, model, theme, fonts)
     }
 }
 
@@ -52,26 +60,12 @@ fn render_tall_screen(
     let hf = h as f32;
     let mut pm = Pixmap::new(w, h).expect("valid screen size");
 
-    let bg = theme
-        .colors
-        .get("darker_background")
-        .copied()
-        .unwrap_or(theme.background);
-    let panel = theme
-        .colors
-        .get("lighter_background")
-        .copied()
-        .unwrap_or(theme.selection);
-    let fg = theme
-        .colors
-        .get("bright_foreground")
-        .copied()
-        .unwrap_or(theme.foreground);
-    let muted = theme
-        .colors
-        .get("dark_foreground")
-        .copied()
-        .unwrap_or(theme.muted);
+    let ThemeSurface {
+        bg,
+        panel,
+        fg,
+        muted,
+    } = ThemeSurface::from_theme(theme);
     let accent = model.page_accent.unwrap_or(theme.accent);
 
     pm.fill(rgb_to_color(bg));
@@ -211,26 +205,12 @@ fn render_touchstrip(
     let hf = h as f32;
     let mut pm = Pixmap::new(w, h).expect("valid touchstrip size");
 
-    let bg = theme
-        .colors
-        .get("darker_background")
-        .copied()
-        .unwrap_or(theme.background);
-    let panel = theme
-        .colors
-        .get("lighter_background")
-        .copied()
-        .unwrap_or(theme.selection);
-    let fg = theme
-        .colors
-        .get("bright_foreground")
-        .copied()
-        .unwrap_or(theme.foreground);
-    let muted = theme
-        .colors
-        .get("dark_foreground")
-        .copied()
-        .unwrap_or(theme.muted);
+    let ThemeSurface {
+        bg,
+        panel,
+        fg,
+        muted,
+    } = ThemeSurface::from_theme(theme);
     let accent = model.page_accent.unwrap_or(theme.accent);
 
     pm.fill(rgb_to_color(bg));
@@ -355,38 +335,4 @@ pub fn render_deck_preview(
     }
 
     canvas
-}
-
-fn fill_rounded(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, color: Rgb) {
-    if let Some(path) = rounded_rect(x, y, w, h, r) {
-        let mut paint = Paint::default();
-        paint.set_color(rgb_to_color(color));
-        paint.anti_alias = true;
-        pm.fill_path(
-            &path,
-            &paint,
-            FillRule::Winding,
-            Transform::identity(),
-            None,
-        );
-    }
-}
-
-fn stroke_rounded(
-    pm: &mut Pixmap,
-    (x, y, w, h): (f32, f32, f32, f32),
-    r: f32,
-    color: Rgb,
-    width: f32,
-) {
-    if let Some(path) = rounded_rect(x, y, w, h, r) {
-        let mut paint = Paint::default();
-        paint.set_color(rgb_to_color(color));
-        paint.anti_alias = true;
-        let stroke = Stroke {
-            width,
-            ..Stroke::default()
-        };
-        pm.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
-    }
 }

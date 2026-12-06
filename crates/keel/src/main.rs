@@ -55,11 +55,17 @@ fn run() -> Result<()> {
         return Ok(());
     }
 
+    if args.contains(["-h", "--help"]) {
+        print!("{HELP}");
+        return Ok(());
+    }
+
     let Some(cmd) = args.subcommand()? else {
+        reject_extra(args)?;
         print!("{HELP}");
         return Ok(());
     };
-    if cmd == "help" || args.contains(["-h", "--help"]) {
+    if cmd == "help" {
         print!("{HELP}");
         return Ok(());
     }

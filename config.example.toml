@@ -35,3 +35,17 @@ dial_rings = true
 [omarchy]
 # Override path to Omarchy's active colors.toml (optional; auto-detected by default)
 # theme_file = "~/.local/state/omarchy/current/theme/colors.toml"
+
+# Optional per-deck overrides (galleon-100-sd, stream-deck-plus, stream-deck-mini).
+# Custom `pages` and `dials` merge independently over built-in Omarchy defaults.
+# Full schema and all 11 action types: docs/CONFIGURATION.md
+#
+# [decks.galleon-100-sd]
+# enabled = true
+# brightness = 80
+#
+# [[decks.galleon-100-sd.dials]]
+# dial = 0
+# title = "Page"
+# turn = { type = "page", target = "step" }
+# press = { type = "rgb", command = "pulse", color = "green" }

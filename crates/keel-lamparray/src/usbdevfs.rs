@@ -1,5 +1,8 @@
 use crate::descriptor::LampArrayReportIds;
-use crate::protocol::{LampArrayAttributes, build_control_report, build_multi_update_reports};
+use crate::protocol::{
+    LampArrayAttributes, MAX_LAMPS_PER_MULTI_UPDATE, MULTI_UPDATE_REPORT_SIZE,
+    build_control_report, fill_multi_update_report,
+};
 use anyhow::{Context, Result, bail};
 use keel_core::{DeviceId, Rgb, RgbDevice, RgbKind, RgbSpec};
 use std::fs::{self, File, OpenOptions};
@@ -17,16 +20,14 @@ struct UsbdevfsCtrlTransfer {
     data: *mut libc::c_void,
 }
 
-// Linux <linux/usbdevice_fs.h> ioctl constants (portable across x86_64 and aarch64).
-const fn ioc(dir: u32, ty: u8, nr: u8, size: usize) -> libc::c_ulong {
-    (((dir as u64) << 30) | ((size as u64) << 16) | ((ty as u64) << 8) | (nr as u64))
-        as libc::c_ulong
+// Linux <linux/usbdevice_fs.h> ioctl constants (portable across glibc/musl, x86_64/aarch64).
+const fn ioc(dir: u32, ty: u8, nr: u8, size: usize) -> libc::Ioctl {
+    (((dir as u64) << 30) | ((size as u64) << 16) | ((ty as u64) << 8) | (nr as u64)) as libc::Ioctl
 }
 
-const USBDEVFS_CONTROL: libc::c_ulong =
-    ioc(3, b'U', 0, std::mem::size_of::<UsbdevfsCtrlTransfer>());
-const USBDEVFS_CLAIMINTERFACE: libc::c_ulong = ioc(2, b'U', 15, std::mem::size_of::<u32>());
-const USBDEVFS_RELEASEINTERFACE: libc::c_ulong = ioc(2, b'U', 16, std::mem::size_of::<u32>());
+const USBDEVFS_CONTROL: libc::Ioctl = ioc(3, b'U', 0, std::mem::size_of::<UsbdevfsCtrlTransfer>());
+const USBDEVFS_CLAIMINTERFACE: libc::Ioctl = ioc(2, b'U', 15, std::mem::size_of::<u32>());
+const USBDEVFS_RELEASEINTERFACE: libc::Ioctl = ioc(2, b'U', 16, std::mem::size_of::<u32>());
 
 const HID_REQ_GET_REPORT: u8 = 0x01;
 const HID_REQ_SET_REPORT: u8 = 0x09;
@@ -61,7 +62,6 @@ pub struct UsbLampArrayDevice {
     interface: u32,
     file: File,
     ids: LampArrayReportIds,
-    claimed: bool,
     host_control: bool,
 }
 
@@ -131,7 +131,7 @@ impl UsbLampArrayDevice {
         claim_interface(file.as_raw_fd(), iface)?;
 
         let result = (|| -> Result<(LampArrayReportIds, LampArrayAttributes)> {
-            let mut desc_buf = [0u8; 512];
+            let mut desc_buf = vec![0u8; 4096];
             let n = ctrl_transfer(
                 file.as_raw_fd(),
                 0x81,
@@ -172,7 +172,6 @@ impl UsbLampArrayDevice {
                 interface: iface,
                 file,
                 ids,
-                claimed: true,
                 host_control: false,
             }),
             Err(err) => {
@@ -183,7 +182,7 @@ impl UsbLampArrayDevice {
     }
 
     fn set_feature_report(&self, report_id: u8, payload: &mut [u8]) -> Result<()> {
-        ctrl_transfer(
+        let written = ctrl_transfer(
             self.file.as_raw_fd(),
             0x21,
             HID_REQ_SET_REPORT,
@@ -191,6 +190,12 @@ impl UsbLampArrayDevice {
             self.interface as u16,
             payload,
         )?;
+        if written != payload.len() {
+            bail!(
+                "short SET_REPORT(id=0x{report_id:02x}): sent {written}/{} bytes",
+                payload.len()
+            );
+        }
         Ok(())
     }
 }
@@ -227,7 +232,16 @@ impl RgbDevice for UsbLampArrayDevice {
         if !self.host_control {
             self.acquire()?;
         }
-        for mut report in build_multi_update_reports(self.ids.multi_update, leds) {
+        let total_chunks = leds.len().div_ceil(MAX_LAMPS_PER_MULTI_UPDATE);
+        let mut report = [0u8; MULTI_UPDATE_REPORT_SIZE];
+        for (chunk_idx, chunk) in leds.chunks(MAX_LAMPS_PER_MULTI_UPDATE).enumerate() {
+            fill_multi_update_report(
+                &mut report,
+                self.ids.multi_update,
+                chunk_idx * MAX_LAMPS_PER_MULTI_UPDATE,
+                chunk,
+                chunk_idx + 1 == total_chunks,
+            );
             self.set_feature_report(self.ids.multi_update, &mut report)
                 .context("LampMultiUpdateReport failed")?;
         }
@@ -239,42 +253,49 @@ impl RgbDevice for UsbLampArrayDevice {
             return Ok(());
         }
         let mut report = build_control_report(self.ids.control, true);
-        let res = self.set_feature_report(self.ids.control, &mut report);
+        self.set_feature_report(self.ids.control, &mut report)?;
         self.host_control = false;
-        res
+        Ok(())
     }
 }
 
 impl Drop for UsbLampArrayDevice {
     fn drop(&mut self) {
         let _ = self.release();
-        if self.claimed {
-            let _ = release_interface(self.file.as_raw_fd(), self.interface);
-            self.claimed = false;
-        }
+        let _ = release_interface(self.file.as_raw_fd(), self.interface);
     }
 }
 
 fn claim_interface(fd: i32, iface: u32) -> Result<()> {
     let mut n = iface;
-    // SAFETY: USBDEVFS_CLAIMINTERFACE takes a pointer to an unsigned int interface number.
-    let rc = unsafe { libc::ioctl(fd, USBDEVFS_CLAIMINTERFACE, &mut n as *mut u32) };
-    if rc < 0 {
-        return Err(std::io::Error::last_os_error())
-            .with_context(|| format!("USBDEVFS_CLAIMINTERFACE({iface}) failed"));
+    loop {
+        // SAFETY: USBDEVFS_CLAIMINTERFACE takes a pointer to an unsigned int interface number.
+        let rc = unsafe { libc::ioctl(fd, USBDEVFS_CLAIMINTERFACE, &mut n as *mut u32) };
+        if rc >= 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err).with_context(|| format!("USBDEVFS_CLAIMINTERFACE({iface}) failed"));
     }
-    Ok(())
 }
 
 fn release_interface(fd: i32, iface: u32) -> Result<()> {
     let mut n = iface;
-    // SAFETY: USBDEVFS_RELEASEINTERFACE takes a pointer to an unsigned int interface number.
-    let rc = unsafe { libc::ioctl(fd, USBDEVFS_RELEASEINTERFACE, &mut n as *mut u32) };
-    if rc < 0 {
-        return Err(std::io::Error::last_os_error())
-            .with_context(|| format!("USBDEVFS_RELEASEINTERFACE({iface}) failed"));
+    loop {
+        // SAFETY: USBDEVFS_RELEASEINTERFACE takes a pointer to an unsigned int interface number.
+        let rc = unsafe { libc::ioctl(fd, USBDEVFS_RELEASEINTERFACE, &mut n as *mut u32) };
+        if rc >= 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err).with_context(|| format!("USBDEVFS_RELEASEINTERFACE({iface}) failed"));
     }
-    Ok(())
 }
 
 fn ctrl_transfer(
@@ -294,14 +315,21 @@ fn ctrl_transfer(
         timeout: CTRL_TIMEOUT_MS,
         data: buf.as_mut_ptr().cast::<libc::c_void>(),
     };
-    // SAFETY: `ctrl` points to valid mutable buffer `buf` for the duration of the ioctl.
-    let rc = unsafe { libc::ioctl(fd, USBDEVFS_CONTROL, &mut ctrl as *mut UsbdevfsCtrlTransfer) };
-    if rc < 0 {
-        return Err(std::io::Error::last_os_error()).with_context(|| {
+    loop {
+        // SAFETY: `ctrl` points to valid mutable buffer `buf` for the duration of the ioctl.
+        let rc =
+            unsafe { libc::ioctl(fd, USBDEVFS_CONTROL, &mut ctrl as *mut UsbdevfsCtrlTransfer) };
+        if rc >= 0 {
+            return Ok(rc as usize);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err).with_context(|| {
             format!(
                 "USBDEVFS_CONTROL(req=0x{b_request:02x}, wValue=0x{w_value:04x}, iface={w_index}) failed"
             )
         });
     }
-    Ok(rc as usize)
 }

@@ -16,7 +16,7 @@ use keel_core::{
 };
 use keel_render::{
     DialHint, FontSet, KeyTileModel, ScreenModel, encode_for_deck, encode_jpeg, render_key_tile,
-    render_screen,
+    render_screen, screen_shows_clock,
 };
 use keel_streamdeck::HidrawDeckDevice;
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
@@ -24,7 +24,7 @@ use nix::sys::signal::{SigSet, Signal};
 use nix::sys::signalfd::{SfdFlags, SignalFd};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -32,12 +32,14 @@ use std::time::{Duration, Instant};
 
 const FRAME_INTERVAL: Duration = Duration::from_millis(33); // ~30 fps while animating
 const JPEG_QUALITY: u8 = 88;
+const MAX_IPC_LINE_BYTES: u64 = 16 * 1024;
 
 struct ManagedDeck {
     device: HidrawDeckDevice,
     config: DeckConfig,
     active_page: usize,
     pressed_keys: Vec<bool>,
+    held_virtual_keys: HashMap<u8, String>,
     notification: Option<(String, String, Instant)>,
     next_keep_alive: Option<Instant>,
     dirty_all: bool,
@@ -54,11 +56,25 @@ impl ManagedDeck {
             config,
             active_page: 0,
             pressed_keys: vec![false; key_count],
+            held_virtual_keys: HashMap::new(),
             notification: None,
             next_keep_alive,
             dirty_all: true,
             dirty_screen: true,
             dirty_keys: Vec::new(),
+        }
+    }
+
+    fn has_clock_screen(&self) -> bool {
+        self.device
+            .spec()
+            .screen_size
+            .is_some_and(|(w, h)| screen_shows_clock(w, h))
+    }
+
+    fn mark_key_dirty(&mut self, key: u8) {
+        if !self.dirty_all && !self.dirty_keys.contains(&key) {
+            self.dirty_keys.push(key);
         }
     }
 
@@ -85,6 +101,7 @@ impl ManagedDeck {
         let next = ((self.active_page as isize + delta) % len + len) % len;
         if next as usize != self.active_page {
             self.active_page = next as usize;
+            self.pressed_keys.fill(false);
             self.dirty_all = true;
             self.dirty_screen = true;
         }
@@ -106,9 +123,12 @@ impl ManagedDeck {
                 else {
                     anyhow::bail!("unknown page '{target}' on {}", self.device.spec().slug);
                 };
-                self.active_page = idx;
-                self.dirty_all = true;
-                self.dirty_screen = true;
+                if idx != self.active_page {
+                    self.active_page = idx;
+                    self.pressed_keys.fill(false);
+                    self.dirty_all = true;
+                    self.dirty_screen = true;
+                }
             }
         }
         Ok(self.current_page_name())
@@ -178,6 +198,7 @@ impl ManagedDeck {
         let page_accent = self.page_accent(theme);
 
         let keys_to_draw: Vec<u8> = if self.dirty_all {
+            self.dirty_keys.clear();
             (0..spec.key_count() as u8).collect()
         } else {
             std::mem::take(&mut self.dirty_keys)
@@ -248,8 +269,9 @@ pub struct Daemon {
     fonts: Option<FontSet>,
     keypad: VirtualKeypad,
     volume: (Option<u8>, bool),
-    last_minute: u32,
+    last_clock_tick: i64,
     rgb_dirty: bool,
+    yield_reacquire_pending: bool,
 }
 
 impl Daemon {
@@ -368,8 +390,9 @@ impl Daemon {
             fonts,
             keypad,
             volume,
-            last_minute: Local::now().minute(),
+            last_clock_tick: current_clock_tick(),
             rgb_dirty: true,
+            yield_reacquire_pending: false,
         };
 
         // Block SIGINT/SIGTERM/SIGHUP/SIGCHLD so signalfd handles clean shutdown,
@@ -417,15 +440,24 @@ impl Daemon {
         loop {
             let now = Instant::now();
 
-            // Check minute tick for screens displaying the clock
-            let cur_min = Local::now().minute();
-            if cur_min != self.last_minute {
-                self.last_minute = cur_min;
+            // Check minute tick for screens that actually display a clock (skips touchstrips).
+            // Using epoch-minute handles suspend/resume across hours or days cleanly.
+            let cur_tick = current_clock_tick();
+            if cur_tick != self.last_clock_tick {
+                self.last_clock_tick = cur_tick;
                 for deck in &mut self.decks {
-                    if deck.device.spec().screen_size.is_some() {
+                    if deck.has_clock_screen() {
                         deck.dirty_screen = true;
                     }
                 }
+            }
+
+            // Re-acquire RGB devices once a Corsair Web Hub 60s yield backoff expires.
+            if self.yield_reacquire_pending
+                && self.rgb_devices.iter().all(|d| d.yield_until().is_none())
+            {
+                self.yield_reacquire_pending = false;
+                self.rgb_dirty = true;
             }
 
             // Expire RGB overlays & deck toast notifications
@@ -461,7 +493,9 @@ impl Daemon {
                 self.sync_rgb(now);
                 self.rgb_dirty = false;
                 next_frame_at = if self.compositor.has_animation() {
-                    Some(Instant::now() + FRAME_INTERVAL)
+                    let target = now + FRAME_INTERVAL;
+                    let after = Instant::now();
+                    Some(target.max(after))
                 } else {
                     None
                 };
@@ -504,7 +538,17 @@ impl Daemon {
                 .filter(|_| !self.host_remaps.is_empty())
                 .map(BragiKeySource::fd);
 
-            let (sig_ready, ipc_ready, watch_ready, ready_decks, ready_rgb, bragi_keys_ready) = {
+            let (
+                sig_ready,
+                ipc_ready,
+                watch_ready,
+                ready_decks,
+                dead_decks,
+                ready_rgb,
+                dead_rgb,
+                bragi_keys_ready,
+                bragi_keys_dead,
+            ) = {
                 let mut pollfds = Vec::with_capacity(
                     3 + deck_fds.len() + rgb_monitors.len() + usize::from(bragi_key_fd.is_some()),
                 );
@@ -541,21 +585,31 @@ impl Daemon {
                 let watch_ready = is_readable(&pollfds[2]);
 
                 let deck_base = 3;
-                let ready_decks: Vec<usize> = deck_fds
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, &(idx, _))| {
-                        is_readable(&pollfds[deck_base + i]).then_some(idx)
-                    })
-                    .collect();
+                let mut ready_decks = Vec::new();
+                let mut dead_decks = Vec::new();
+                for (i, &(idx, _)) in deck_fds.iter().enumerate() {
+                    let pfd = &pollfds[deck_base + i];
+                    if is_hung_up(pfd) && !is_readable(pfd) {
+                        dead_decks.push(idx);
+                    } else if is_readable(pfd) {
+                        ready_decks.push(idx);
+                    }
+                }
 
                 let rgb_base = deck_base + deck_fds.len();
-                let ready_rgb: Vec<usize> = rgb_monitors
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, &(idx, _))| is_readable(&pollfds[rgb_base + i]).then_some(idx))
-                    .collect();
+                let mut ready_rgb = Vec::new();
+                let mut dead_rgb = Vec::new();
+                for (i, &(idx, _)) in rgb_monitors.iter().enumerate() {
+                    let pfd = &pollfds[rgb_base + i];
+                    if is_hung_up(pfd) && !is_readable(pfd) {
+                        dead_rgb.push(idx);
+                    } else if is_readable(pfd) {
+                        ready_rgb.push(idx);
+                    }
+                }
 
+                let bragi_keys_dead = bragi_slot
+                    .is_some_and(|slot| is_hung_up(&pollfds[slot]) && !is_readable(&pollfds[slot]));
                 let bragi_keys_ready = bragi_slot.is_some_and(|slot| is_readable(&pollfds[slot]));
 
                 (
@@ -563,8 +617,11 @@ impl Daemon {
                     ipc_ready,
                     watch_ready,
                     ready_decks,
+                    dead_decks,
                     ready_rgb,
+                    dead_rgb,
                     bragi_keys_ready,
+                    bragi_keys_dead,
                 )
             };
 
@@ -576,7 +633,11 @@ impl Daemon {
                             eprintln!("keel: shutting down cleanly, restoring hardware...");
                             return Ok(());
                         }
-                        Ok(Signal::SIGHUP) => self.reload_all(),
+                        Ok(Signal::SIGHUP) => {
+                            if let Err(err) = self.reload_all(watcher) {
+                                eprintln!("keel: reload error: {err:#}");
+                            }
+                        }
                         Ok(Signal::SIGCHLD) => reap_children(),
                         _ => {}
                     }
@@ -587,7 +648,7 @@ impl Daemon {
             if ipc_ready {
                 loop {
                     match listener.accept() {
-                        Ok((stream, _)) => self.handle_client(stream),
+                        Ok((stream, _)) => self.handle_client(stream, watcher),
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                         Err(e) => {
                             eprintln!("keel: accept error: {e}");
@@ -598,40 +659,83 @@ impl Daemon {
             }
 
             // 3. Omarchy theme & config changes
-            if watch_ready && watcher.drain_events() {
-                self.reload_all();
+            if watch_ready
+                && watcher.drain_events()
+                && let Err(err) = self.reload_all(watcher)
+            {
+                eprintln!("keel: reload error: {err:#}");
             }
 
-            // 4. Stream Deck inputs (keys, dials, touchstrip)
+            // 4. Stream Deck inputs (keys, dials, touchstrip) & clean disconnect detachment
+            let mut decks_to_remove = dead_decks;
             for deck_idx in ready_decks {
                 let events = match self.decks[deck_idx].device.read_events() {
                     Ok(ev) => ev,
                     Err(err) => {
                         eprintln!(
-                            "keel: input error on {}: {err}",
+                            "keel: disconnecting {} after input error: {err}",
                             self.decks[deck_idx].device.spec().name
                         );
+                        decks_to_remove.push(deck_idx);
                         continue;
                     }
                 };
-                for ev in events {
+                for ev in coalesce_dial_rotations(events) {
                     self.handle_deck_event(deck_idx, ev);
                 }
             }
+            if !decks_to_remove.is_empty() {
+                decks_to_remove.sort_unstable();
+                decks_to_remove.dedup();
+                for idx in decks_to_remove.into_iter().rev() {
+                    let removed = self.decks.remove(idx);
+                    for (_, kname) in removed.held_virtual_keys {
+                        let _ = self.keypad.set_key(&kname, false);
+                    }
+                    eprintln!("keel: detached deck {}", removed.device.spec().name);
+                }
+            }
 
-            // 5. Unsolicited Bragi traffic (polite yield to Corsair Web Hub)
+            // 5. Unsolicited Bragi traffic (polite yield to Corsair Web Hub) & disconnect cleanup
+            let mut rgb_to_remove = dead_rgb;
             for dev_idx in ready_rgb {
-                if let Ok(true) = self.rgb_devices[dev_idx].check_yield() {
-                    eprintln!(
-                        "keel: yielded {} to another host (backing off 60s)",
-                        self.rgb_devices[dev_idx].spec().name
-                    );
+                match self.rgb_devices[dev_idx].check_yield() {
+                    Ok(true) => {
+                        eprintln!(
+                            "keel: yielded {} to another host (backing off 60s)",
+                            self.rgb_devices[dev_idx].spec().name
+                        );
+                        self.yield_reacquire_pending = true;
+                        self.release_forwarded_bragi_keys();
+                    }
+                    Ok(false) => {}
+                    Err(err) => {
+                        eprintln!(
+                            "keel: detaching RGB device {}: {err}",
+                            self.rgb_devices[dev_idx].spec().name
+                        );
+                        rgb_to_remove.push(dev_idx);
+                    }
+                }
+            }
+            if !rgb_to_remove.is_empty() {
+                rgb_to_remove.sort_unstable();
+                rgb_to_remove.dedup();
+                for idx in rgb_to_remove.into_iter().rev() {
+                    let removed = self.rgb_devices.remove(idx);
+                    eprintln!("keel: detached rgb {}", removed.spec().name);
+                }
+                if !self.keyboard_in_host_mode() {
                     self.release_forwarded_bragi_keys();
                 }
             }
 
             // 6. Bragi MI_02 vendor key bridge (restores Web Hub remapped keys suppressed in mode 2)
-            if bragi_keys_ready {
+            if bragi_keys_dead {
+                eprintln!("keel: bragi key bridge disconnected; detaching");
+                self.release_forwarded_bragi_keys();
+                self.bragi_keys = None;
+            } else if bragi_keys_ready {
                 self.handle_bragi_key_events();
             }
         }
@@ -644,7 +748,7 @@ impl Daemon {
                 if let Some(slot) = self.decks[deck_idx].pressed_keys.get_mut(usize::from(key)) {
                     *slot = true;
                 }
-                self.decks[deck_idx].dirty_keys.push(key);
+                self.decks[deck_idx].mark_key_dirty(key);
 
                 let action = self.decks[deck_idx]
                     .config
@@ -653,22 +757,28 @@ impl Daemon {
                     .and_then(|p| p.keys.iter().find(|k| k.key == key))
                     .map(|k| k.action.clone());
                 if let Some(action) = action {
-                    self.execute_action(deck_idx, &action, 1, true, now);
+                    if let ActionConfig::Key { key: kname } = &action {
+                        if let Err(err) = self.keypad.set_key(kname, true) {
+                            eprintln!("keel: virtual key '{kname}' failed: {err}");
+                        } else {
+                            self.decks[deck_idx]
+                                .held_virtual_keys
+                                .insert(key, kname.clone());
+                        }
+                    } else {
+                        self.execute_action(deck_idx, &action, 1, now);
+                    }
                 }
             }
             DeckEvent::KeyReleased { key } => {
-                if let Some(slot) = self.decks[deck_idx].pressed_keys.get_mut(usize::from(key)) {
+                if let Some(slot) = self.decks[deck_idx].pressed_keys.get_mut(usize::from(key))
+                    && *slot
+                {
                     *slot = false;
+                    self.decks[deck_idx].mark_key_dirty(key);
                 }
-                self.decks[deck_idx].dirty_keys.push(key);
 
-                let action = self.decks[deck_idx]
-                    .config
-                    .pages
-                    .get(self.decks[deck_idx].active_page)
-                    .and_then(|p| p.keys.iter().find(|k| k.key == key))
-                    .map(|k| k.action.clone());
-                if let Some(ActionConfig::Key { key: kname }) = action {
+                if let Some(kname) = self.decks[deck_idx].held_virtual_keys.remove(&key) {
                     let _ = self.keypad.set_key(&kname, false);
                 }
             }
@@ -680,7 +790,7 @@ impl Daemon {
                     .find(|d| d.dial == dial)
                     .and_then(|d| d.turn.clone());
                 if let Some(action) = action {
-                    self.execute_action(deck_idx, &action, i32::from(steps), true, now);
+                    self.execute_action(deck_idx, &action, i32::from(steps), now);
                 }
             }
             DeckEvent::DialPressed { dial } => {
@@ -691,7 +801,7 @@ impl Daemon {
                     .find(|d| d.dial == dial)
                     .and_then(|d| d.press.clone());
                 if let Some(action) = action {
-                    self.execute_action(deck_idx, &action, 1, true, now);
+                    self.execute_action(deck_idx, &action, 1, now);
                 }
             }
             DeckEvent::DialReleased { .. } => {}
@@ -711,7 +821,7 @@ impl Daemon {
                         .find(|d| d.dial == col)
                         .and_then(|d| d.press.clone());
                     if let Some(action) = action {
-                        self.execute_action(deck_idx, &action, 1, true, now);
+                        self.execute_action(deck_idx, &action, 1, now);
                     }
                 }
             }
@@ -724,17 +834,7 @@ impl Daemon {
         }
     }
 
-    fn execute_action(
-        &mut self,
-        deck_idx: usize,
-        action: &ActionConfig,
-        steps: i32,
-        pressed: bool,
-        now: Instant,
-    ) {
-        if !pressed {
-            return;
-        }
+    fn execute_action(&mut self, deck_idx: usize, action: &ActionConfig, steps: i32, now: Instant) {
         match action {
             ActionConfig::None => {}
             ActionConfig::Exec { command } => spawn_shell(command),
@@ -767,8 +867,11 @@ impl Daemon {
             }
             ActionConfig::Media { command } => spawn_media(command),
             ActionConfig::Key { key } => {
+                // Momentary key tap when invoked from dials/touchstrip (keys track press/release above).
                 if let Err(err) = self.keypad.set_key(key, true) {
                     eprintln!("keel: virtual key '{key}' failed: {err}");
+                } else {
+                    let _ = self.keypad.set_key(key, false);
                 }
             }
             ActionConfig::Page { target } => {
@@ -781,11 +884,7 @@ impl Daemon {
             ActionConfig::Rgb { command, color } => match command.to_ascii_lowercase().as_str() {
                 "pulse" => {
                     let c = color.as_deref().unwrap_or("green");
-                    let led_count = self
-                        .rgb_devices
-                        .iter()
-                        .find(|d| d.spec().kind == RgbKind::Keyboard)
-                        .map_or(146, |d| d.spec().led_count);
+                    let led_count = self.keyboard_led_count();
                     let _ = self.compositor.add_pulse(
                         c,
                         PulseStyle::Ripple,
@@ -836,6 +935,13 @@ impl Daemon {
         }
     }
 
+    fn keyboard_led_count(&self) -> usize {
+        self.rgb_devices
+            .iter()
+            .find(|d| d.spec().kind == RgbKind::Keyboard)
+            .map_or(146, |d| d.spec().led_count)
+    }
+
     fn compute_next_timeout(&self, next_frame_at: Option<Instant>, now: Instant) -> PollTimeout {
         let mut soonest: Option<Duration> = None;
         let mut consider = |d: Duration| {
@@ -851,6 +957,11 @@ impl Daemon {
         if let Some(exp) = self.compositor.next_expiry(now) {
             consider(exp);
         }
+        for dev in &self.rgb_devices {
+            if let Some(until) = dev.yield_until() {
+                consider(until.saturating_duration_since(now));
+            }
+        }
         for deck in &self.decks {
             if let Some(ka) = deck.next_keep_alive {
                 consider(ka.saturating_duration_since(now));
@@ -860,12 +971,8 @@ impl Daemon {
             }
         }
 
-        // If any connected deck has a screen showing the clock, wake right after the next minute.
-        if self
-            .decks
-            .iter()
-            .any(|d| d.device.spec().screen_size.is_some())
-        {
+        // Only wake on minute boundaries if a connected deck actually renders a clock.
+        if self.decks.iter().any(ManagedDeck::has_clock_screen) {
             let secs_left = 60u64
                 .saturating_sub(u64::from(Local::now().second()))
                 .max(1);
@@ -881,29 +988,34 @@ impl Daemon {
         }
     }
 
-    fn reload_all(&mut self) {
-        if let Ok(cfg) = Config::load_or_default(&self.config_path) {
-            self.theme_path = cfg.theme_file();
-            self.compositor.apply_config(&cfg.rgb);
-            for deck in &mut self.decks {
-                let new_cfg = cfg.deck_config_for(deck.device.spec().slug);
-                if new_cfg.brightness != deck.config.brightness {
-                    let _ = deck.device.set_brightness(new_cfg.brightness);
-                }
-                deck.config = new_cfg;
-                if deck.active_page >= deck.config.pages.len() {
-                    deck.active_page = 0;
-                }
-                deck.dirty_all = true;
-                deck.dirty_screen = true;
+    fn reload_all(&mut self, watcher: &mut FileWatcher) -> Result<()> {
+        let cfg = Config::load_or_default(&self.config_path)?;
+        self.theme_path = cfg.theme_file();
+        watcher.set_targets(&[self.theme_path.clone(), self.config_path.clone()]);
+        self.compositor.apply_config(&cfg.rgb);
+        for deck in &mut self.decks {
+            let new_cfg = cfg.deck_config_for(deck.device.spec().slug);
+            if new_cfg.brightness != deck.config.brightness {
+                let _ = deck.device.set_brightness(new_cfg.brightness);
             }
-            self.host_remaps = compile_host_remaps(&cfg.rgb.host_key_remaps);
+            deck.config = new_cfg;
+            if deck.active_page >= deck.config.pages.len() {
+                deck.active_page = 0;
+            }
+            deck.dirty_all = true;
+            deck.dirty_screen = true;
+        }
+        let new_remaps = compile_host_remaps(&cfg.rgb.host_key_remaps);
+        if new_remaps != self.host_remaps {
+            self.release_forwarded_bragi_keys();
+            self.host_remaps = new_remaps;
             if !self.host_remaps.is_empty() && self.bragi_keys.is_some() {
                 let _ = self.keypad.warm();
             }
-            self.config = cfg;
-            self.rgb_dirty = true;
         }
+        self.config = cfg;
+        self.rgb_dirty = true;
+
         if let Ok(theme) = OmarchyTheme::load(&self.theme_path)
             && theme != self.compositor.theme
         {
@@ -918,6 +1030,7 @@ impl Daemon {
                 deck.dirty_screen = true;
             }
         }
+        Ok(())
     }
 
     fn sync_rgb(&mut self, now: Instant) {
@@ -941,6 +1054,9 @@ impl Daemon {
             if let Err(err) = dev.write_frame(&frame) {
                 eprintln!("keel: frame write failed for {}: {err}", dev.spec().name);
             }
+            if dev.yield_until().is_some() {
+                self.yield_reacquire_pending = true;
+            }
         }
         if !self.keyboard_in_host_mode() {
             self.release_forwarded_bragi_keys();
@@ -958,7 +1074,15 @@ impl Daemon {
         let Some(src) = self.bragi_keys.as_mut() else {
             return;
         };
-        let events = src.read_events();
+        let events = match src.read_events() {
+            Ok(ev) => ev,
+            Err(err) => {
+                eprintln!("keel: bragi key bridge error ({err}); detaching");
+                self.release_forwarded_bragi_keys();
+                self.bragi_keys = None;
+                return;
+            }
+        };
         if !in_host {
             return;
         }
@@ -986,15 +1110,15 @@ impl Daemon {
         }
     }
 
-    fn handle_client(&mut self, mut stream: UnixStream) {
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    fn handle_client(&mut self, mut stream: UnixStream, watcher: &mut FileWatcher) {
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
         let mut line = String::new();
-        let read_res = BufReader::new(&stream).read_line(&mut line);
+        let read_res = BufReader::new((&stream).take(MAX_IPC_LINE_BYTES)).read_line(&mut line);
         let response = match read_res {
             Ok(0) => return,
             Ok(_) => match serde_json::from_str::<Request>(line.trim()) {
-                Ok(req) => self.dispatch(req),
+                Ok(req) => self.dispatch(req, watcher),
                 Err(err) => Response::err(format!("invalid JSON request: {err}")),
             },
             Err(err) => Response::err(format!("read failed: {err}")),
@@ -1005,14 +1129,14 @@ impl Daemon {
         }
     }
 
-    fn dispatch(&mut self, req: Request) -> Response {
+    fn dispatch(&mut self, req: Request, watcher: &mut FileWatcher) -> Response {
         let now = Instant::now();
         match req {
             Request::Status => Response::status(self.build_status()),
-            Request::Reload => {
-                self.reload_all();
-                Response::ok_msg("reloaded config and Omarchy theme")
-            }
+            Request::Reload => match self.reload_all(watcher) {
+                Ok(()) => Response::ok_msg("reloaded config and Omarchy theme"),
+                Err(err) => Response::err(format!("reload failed: {err:#}")),
+            },
             Request::RgbSet {
                 mode,
                 color,
@@ -1053,11 +1177,7 @@ impl Daemon {
                 cycles,
                 duration_secs,
             } => {
-                let led_count = self
-                    .rgb_devices
-                    .iter()
-                    .find(|d| d.spec().kind == RgbKind::Keyboard)
-                    .map_or(146, |d| d.spec().led_count);
+                let led_count = self.keyboard_led_count();
                 match self.compositor.add_pulse(
                     &color,
                     style,
@@ -1082,11 +1202,7 @@ impl Daemon {
                 effect,
                 duration_secs,
             } => {
-                let led_count = self
-                    .rgb_devices
-                    .iter()
-                    .find(|d| d.spec().kind == RgbKind::Keyboard)
-                    .map_or(146, |d| d.spec().led_count);
+                let led_count = self.keyboard_led_count();
                 match self.compositor.add_key_highlight(
                     &keys,
                     &color,
@@ -1134,7 +1250,10 @@ impl Daemon {
                 body,
                 duration_secs,
             } => {
-                let exp = now + Duration::from_secs_f32(duration_secs.clamp(0.5, 60.0));
+                if !(0.5..=60.0).contains(&duration_secs) {
+                    return Response::err("notification duration must be between 0.5 and 60s");
+                }
+                let exp = now + Duration::from_secs_f32(duration_secs);
                 let mut count = 0;
                 for d in &mut self.decks {
                     if let Some(filter) = &device
@@ -1240,8 +1359,41 @@ fn compile_host_remaps(raw: &BTreeMap<String, String>) -> HashMap<u8, String> {
     out
 }
 
+fn current_clock_tick() -> i64 {
+    Local::now().timestamp().div_euclid(60)
+}
+
+/// Coalesce consecutive `DialRotated` events for the same dial within a single HID batch
+/// so fast spins trigger one volume/brightness update instead of N blocking subprocesses.
+fn coalesce_dial_rotations(events: Vec<DeckEvent>) -> Vec<DeckEvent> {
+    let mut out: Vec<DeckEvent> = Vec::with_capacity(events.len());
+    for ev in events {
+        if let DeckEvent::DialRotated { dial, steps } = ev
+            && let Some(DeckEvent::DialRotated {
+                dial: prev_dial,
+                steps: prev_steps,
+            }) = out.last_mut()
+            && *prev_dial == dial
+        {
+            *prev_steps = prev_steps.saturating_add(steps);
+            if *prev_steps == 0 {
+                out.pop();
+            }
+            continue;
+        }
+        out.push(ev);
+    }
+    out
+}
+
 fn is_readable(pfd: &PollFd<'_>) -> bool {
     pfd.revents().is_some_and(|r| r.contains(PollFlags::POLLIN))
+}
+
+fn is_hung_up(pfd: &PollFd<'_>) -> bool {
+    pfd.revents().is_some_and(|r| {
+        r.intersects(PollFlags::POLLHUP | PollFlags::POLLERR | PollFlags::POLLNVAL)
+    })
 }
 
 fn bind_socket(path: &Path) -> Result<UnixListener> {
@@ -1261,4 +1413,41 @@ fn bind_socket(path: &Path) -> Result<UnixListener> {
     }
     UnixListener::bind(path)
         .with_context(|| format!("failed to bind Unix socket at {}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn coalesces_consecutive_same_dial_rotations() {
+        let events = vec![
+            DeckEvent::DialRotated { dial: 1, steps: 2 },
+            DeckEvent::DialRotated { dial: 1, steps: 3 },
+            DeckEvent::DialRotated { dial: 0, steps: -1 },
+            DeckEvent::DialRotated { dial: 1, steps: 1 },
+            DeckEvent::DialRotated { dial: 1, steps: -1 },
+        ];
+        assert_eq!(
+            coalesce_dial_rotations(events),
+            vec![
+                DeckEvent::DialRotated { dial: 1, steps: 5 },
+                DeckEvent::DialRotated { dial: 0, steps: -1 },
+            ]
+        );
+    }
+
+    #[test]
+    fn bind_socket_replaces_stale_socket_and_rejects_live_listener() {
+        let tmp = TempDir::new().unwrap();
+        let sock = tmp.path().join("keel.sock");
+
+        let listener = bind_socket(&sock).unwrap();
+        assert!(bind_socket(&sock).is_err());
+
+        drop(listener);
+        // Stale socket file still exists on disk; re-binding should succeed cleanly
+        let _rebound = bind_socket(&sock).unwrap();
+    }
 }

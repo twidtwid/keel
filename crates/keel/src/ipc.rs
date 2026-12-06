@@ -1,4 +1,4 @@
-use keel_core::{Rgb, RgbKind, RgbMode, ThemeMode, ThemeStyle};
+use keel_core::{RgbKind, RgbMode, ThemeMode, ThemeStyle};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -166,6 +166,3 @@ impl Response {
         }
     }
 }
-
-#[allow(dead_code)]
-fn _assert_rgb_serializable(_: Rgb) {}

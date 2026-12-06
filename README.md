@@ -10,7 +10,7 @@ Single stripped binary (~2.5 MB), zero C/Qt/libusb runtime dependencies, ~0% idl
 ## Features
 
 - **Omarchy live theme sync:** Watches `~/.local/state/omarchy/current/theme/colors.toml` via `inotify` (handling Omarchy's atomic theme swaps across both dark and light themes) and re-renders keyboard lighting, dial rings, and every connected Stream Deck immediately.
-- **Perceptual LED calibration & multi-zone styles:** Applies sRGB-to-LED gamma calibration so themes like Tokyo Night, Catppuccin, Gruvbox, Rose Pine, and Matte Black stay rich and saturated on physical LEDs instead of washing out to pastels. Supports `palette` (default multi-zone), `gradient`, `duotone`, `accent`, `solid`, and `onboard`.
+- **Perceptual LED calibration & multi-zone styles:** Applies sRGB-to-LED gamma calibration so themes like Tokyo Night, Catppuccin, Gruvbox, Rose Pine, and Matte Black stay rich and saturated on physical LEDs instead of washing out to pastels. Supports `theme` (styles: `palette`, `gradient`, `duotone`, `accent`), `solid`, and `onboard` modes.
 - **Spatial RGB overlays & signals:** Layered compositor with 30 fps 2D radial `ripple`, `sweep`, `heartbeat`, and `breathe` pulses (`keel rgb pulse`) that roll across the keyboard and onto HID LampArray dial rings, plus per-key highlights (`keel rgb key`).
 - **Omarchy-native Stream Deck actions:** Built-in pages and dials wired straight into Omarchy's native stack:
   - Per-monitor Hyprland Lua workspaces (`o.workspaces.focus(N)`, `hl.dsp.*`)
@@ -59,7 +59,7 @@ systemctl --user daemon-reload
 systemctl --user enable --now keel.service
 ```
 
-> **Note on Arch/Omarchy packaging:** Following Omarchy packaging conventions, this repository ships source, udev rules, module config, and the user systemd unit; the Arch `PKGBUILD` lives in `omacom/omarchy-pkgs`.
+> **Note on Arch/Omarchy packaging:** Following Omarchy packaging conventions, this repository ships source, udev rules, module config, and the user systemd unit (`ExecStart=%h/.local/bin/keel daemon`); the Arch `PKGBUILD` lives in `omacom/omarchy-pkgs` and rewrites `ExecStart=/usr/bin/keel daemon` for `/usr/lib/systemd/user/keel.service`. See [docs/OMARCHY.md](docs/OMARCHY.md).
 
 ## Configuration
 
@@ -84,10 +84,14 @@ Validate your config offline anytime:
 keel check
 ```
 
+See [docs/CONFIGURATION.md](docs/CONFIGURATION.md) for custom Stream Deck pages, dials, icons, and all 11 action types.
+
 ## CLI reference
 
 ```bash
+keel daemon [--config PATH] [--socket PATH] [--exclude SLUG]...
 keel status [--json]
+keel check [--config PATH] [--json]
 keel rgb set theme [--style palette|gradient|duotone|accent] [--brightness 0..100]
 keel rgb set onboard
 keel rgb set '#7aa2f7'
@@ -96,15 +100,23 @@ keel rgb key F13,Esc orange [--effect steady|pulse] [--duration 10]
 keel rgb clear
 keel page <NAME|next|prev> [--device SLUG]
 keel screen notify "Build" "Tests passed" [--duration 4] [--device SLUG]
-keel preview --device galleon-100-sd --out preview.png
+keel preview --device galleon-100-sd [--page Media] --out preview.png
 keel reload
 ```
 
 ### Hyprland keybinding example (`~/.config/hypr/bindings.lua`)
 
 ```lua
-o.rebind("PRINT", "Pulse keyboard green", "keel rgb pulse green")
+-- Use `~/.local/bin/keel` (or full path) for manual source installs, or `keel` if installed in /usr/bin.
+o.rebind("PRINT", "Pulse keyboard green", "~/.local/bin/keel rgb pulse green")
 ```
+
+## Documentation
+
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Event loop, compositor, LED calibration, and safety invariants
+- [docs/PROTOCOLS.md](docs/PROTOCOLS.md) — Corsair Bragi v1.5, `MI_02` key bridge, HID LampArray `0x59`, and Stream Deck Gen1/Gen2 wire formats
+- [docs/CONFIGURATION.md](docs/CONFIGURATION.md) — Full `config.toml` schema, custom deck pages/dials, and action types
+- [docs/OMARCHY.md](docs/OMARCHY.md) — Omarchy Lua workspaces, shell media/volume OSD, `uwsm-app`, and packaging conventions
 
 ## Workspace layout
 
@@ -120,7 +132,7 @@ o.rebind("PRINT", "Pulse keyboard green", "keel rgb pulse green")
 ## Development
 
 ```bash
-cargo fmt --check
+cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```

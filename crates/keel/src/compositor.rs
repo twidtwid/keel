@@ -278,17 +278,20 @@ impl RgbCompositor {
                     cycles,
                 } => {
                     let duck = pulse_base_duck(progress, *style);
+                    let vivid = color.scale_percent(self.brightness);
+                    let hot = color.lerp(Rgb::WHITE, 0.58).scale_percent(self.brightness);
+                    let onboard_mode = self.mode == RgbMode::Onboard;
                     for (idx, slot) in frame.iter_mut().enumerate() {
                         let pos = led_position(idx, led_count);
                         let (energy, crest) = sample_pulse(*style, pos, *origin, progress, *cycles);
                         *slot = compose_pulse_pixel(
                             *slot,
-                            *color,
+                            vivid,
+                            hot,
                             energy,
                             crest,
                             duck,
-                            self.mode == RgbMode::Onboard,
-                            self.brightness,
+                            onboard_mode,
                         );
                     }
                 }
@@ -364,20 +367,16 @@ impl RgbCompositor {
             } = &overlay.kind
             {
                 let duck = pulse_base_duck(progress, *style);
+                let vivid = color.scale_percent(self.brightness);
+                let hot = color.lerp(Rgb::WHITE, 0.58).scale_percent(self.brightness);
+                let onboard_mode = self.mode == RgbMode::Onboard;
                 for (i, slot) in frame.iter_mut().enumerate() {
                     // Place dial rings just past the keyboard's right edge so traveling waves
                     // physically roll off the keys and flare across Dial 0 -> Dial 1!
                     let pos = (1.06 + i as f32 * 0.08, 0.28);
                     let (energy, crest) = sample_pulse(*style, pos, *origin, progress, *cycles);
-                    *slot = compose_pulse_pixel(
-                        *slot,
-                        *color,
-                        energy,
-                        crest,
-                        duck,
-                        self.mode == RgbMode::Onboard,
-                        self.brightness,
-                    );
+                    *slot =
+                        compose_pulse_pixel(*slot, vivid, hot, energy, crest, duck, onboard_mode);
                 }
             }
         }
@@ -447,9 +446,8 @@ fn sample_pulse(
                 // Rich saturated plasma band right behind the crest
                 let body_d = (dist - (radius - 0.09)) / 0.16;
                 let body = (-body_d * body_d).exp() * env;
-                // Subtle center flash on launch
-                let ignition =
-                    ((-local / 0.14) * (-local / 0.14)).exp() * (-(dist / 0.22).powi(2)).exp();
+                // Subtle center flash on launch (must negate AFTER squaring so it decays!)
+                let ignition = (-((local / 0.14).powi(2))).exp() * (-(dist / 0.22).powi(2)).exp();
 
                 best_energy = best_energy.max((body * 1.05 + ignition * 0.9).min(1.0));
                 best_crest = best_crest.max((crest * 0.95 + ignition * 0.5).min(1.0));
@@ -511,20 +509,18 @@ fn thump_envelope(t: f32, peak_at: f32, decay_width: f32) -> f32 {
 
 fn compose_pulse_pixel(
     base: Rgb,
-    pulse_color: Rgb,
+    vivid: Rgb,
+    hot: Rgb,
     energy: f32,
     crest: f32,
     base_duck: f32,
     onboard_mode: bool,
-    brightness: u8,
 ) -> Rgb {
     let dimmed_base = if onboard_mode {
         Rgb::BLACK
     } else {
         base.scale(base_duck)
     };
-    let vivid = pulse_color.scale_percent(brightness);
-    let hot = pulse_color.lerp(Rgb::WHITE, 0.58).scale_percent(brightness);
     let with_plasma = dimmed_base.lerp(vivid, energy.clamp(0.0, 1.0));
     with_plasma.lerp(hot, (crest * 0.85).clamp(0.0, 1.0))
 }
@@ -586,7 +582,7 @@ mod tests {
         assert!(comp.has_animation());
 
         let mid = comp.render_keyboard(146, t0 + Duration::from_millis(500));
-        assert_eq!(mid[0], Rgb::GREEN);
+        assert_eq!(mid[0], OmarchyTheme::default().green);
 
         assert!(comp.prune_expired(t0 + Duration::from_secs(3)));
         assert!(!comp.needs_host_control());
@@ -608,8 +604,40 @@ mod tests {
         let early = comp.render_keyboard(146, t0 + Duration::from_millis(120));
         assert!(early[0x0b].g > early[0x48].g);
 
-        // Later in the ripple, the wavefront reaches far-right Pause (0x48)
-        let late = comp.render_keyboard(146, t0 + Duration::from_millis(1050));
+        // Later in the ripple (~780ms), the wavefront crest reaches far-right Pause (0x48)
+        // while center key H (0x0b) has cooled back down after ignition/wavefront pass.
+        let late = comp.render_keyboard(146, t0 + Duration::from_millis(780));
         assert!(late[0x48].g > 120);
+        assert!(late[0x0b].g < 40);
+    }
+
+    #[test]
+    fn rejects_nan_pulse_parameters() {
+        let cfg = RgbConfig::default();
+        let mut comp = RgbCompositor::new(&cfg, OmarchyTheme::default());
+        assert!(
+            comp.add_pulse(
+                "green",
+                PulseStyle::Ripple,
+                None,
+                f32::NAN,
+                2.0,
+                146,
+                Instant::now()
+            )
+            .is_err()
+        );
+        assert!(
+            comp.add_pulse(
+                "green",
+                PulseStyle::Ripple,
+                None,
+                2.0,
+                f32::NAN,
+                146,
+                Instant::now()
+            )
+            .is_err()
+        );
     }
 }

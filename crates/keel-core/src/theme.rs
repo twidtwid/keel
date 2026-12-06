@@ -204,6 +204,13 @@ impl OmarchyTheme {
             "foreground" => Ok(self.foreground),
             "selection" => Ok(self.selection),
             "muted" => Ok(self.muted),
+            "red" => Ok(self.red),
+            "green" => Ok(self.green),
+            "yellow" => Ok(self.yellow),
+            "orange" => Ok(self.orange),
+            "blue" => Ok(self.blue),
+            "cyan" => Ok(self.cyan),
+            "magenta" => Ok(self.magenta),
             _ => {
                 if let Some(&rgb) = self.colors.get(&lower) {
                     return Ok(rgb);

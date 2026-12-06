@@ -15,8 +15,17 @@ pub const CMD_SESSION: u8 = 0x1b;
 pub const PROP_OPERATING_MODE: u8 = 0x03;
 pub const PROP_FIRMWARE_VERSION: u8 = 0x13;
 
-pub const MODE_ONBOARD: u8 = 0x01;
-pub const MODE_HOST_CONTROLLED: u8 = 0x02;
+/// Strictly volatile operating modes permitted by `keel-bragi`.
+/// Persistent/flash-write modes are excluded at compile time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum OperatingMode {
+    Onboard = 0x01,
+    HostControlled = 0x02,
+}
+
+pub const MODE_ONBOARD: u8 = OperatingMode::Onboard as u8;
+pub const MODE_HOST_CONTROLLED: u8 = OperatingMode::HostControlled as u8;
 
 /// Status code returned by Bragi v1.5 firmware when an idle session has expired.
 pub const STATUS_SESSION_EXPIRED: u8 = 0x06;
@@ -24,13 +33,14 @@ pub const STATUS_SESSION_EXPIRED: u8 = 0x06;
 /// Build a single Linux hidraw output report (1-byte report ID `0x00` + `packet_size` bytes).
 #[must_use]
 pub fn build_hidraw_report(packet_size: usize, sid: u8, cmd: u8, payload: &[u8]) -> Vec<u8> {
-    let mut report = vec![0u8; 1 + packet_size];
+    let pkt = packet_size.max(5);
+    let mut report = vec![0u8; 1 + pkt];
     // report[0] = 0x00 (unnumbered HID report ID required by Linux hidraw)
     // report[1] = 0x00 (Bragi packet byte 0)
     report[2] = 0x01; // host -> device direction
     report[3] = sid;
     report[4] = cmd;
-    let max_payload = packet_size.saturating_sub(4);
+    let max_payload = pkt - 4;
     let n = payload.len().min(max_payload);
     report[5..5 + n].copy_from_slice(&payload[..n]);
     report
@@ -54,10 +64,8 @@ pub fn read_property_report(packet_size: usize, sid: u8, prop: u8) -> Vec<u8> {
 }
 
 #[must_use]
-pub fn set_operating_mode_report(packet_size: usize, sid: u8, mode: u8) -> Vec<u8> {
-    // Only volatile operating modes 1 (onboard) and 2 (host-controlled) are permitted.
-    debug_assert!(mode == MODE_ONBOARD || mode == MODE_HOST_CONTROLLED);
-    let payload = [PROP_OPERATING_MODE, 0x00, mode, 0x00, 0x00, 0x00];
+pub fn set_operating_mode_report(packet_size: usize, sid: u8, mode: OperatingMode) -> Vec<u8> {
+    let payload = [PROP_OPERATING_MODE, 0x00, mode as u8, 0x00, 0x00, 0x00];
     build_hidraw_report(packet_size, sid, CMD_WRITE_PROPERTY, &payload)
 }
 
@@ -73,7 +81,8 @@ pub fn close_buffer_report(packet_size: usize, sid: u8) -> Vec<u8> {
     build_hidraw_report(packet_size, sid, CMD_CLOSE_BUFFER, &[0x01, 0x00])
 }
 
-/// Encode a full LED frame into `CMD_WRITE_BEGIN` + `CMD_WRITE_CONTINUE` hidraw reports.
+/// Encode a full LED frame into `CMD_WRITE_BEGIN` + `CMD_WRITE_CONTINUE` hidraw reports
+/// without intermediate per-packet payload allocations.
 pub fn encode_frame_reports(profile: &BragiProfile, sid: u8, leds: &[Rgb]) -> Result<Vec<Vec<u8>>> {
     if leds.len() != profile.led_count {
         bail!(
@@ -81,6 +90,13 @@ pub fn encode_frame_reports(profile: &BragiProfile, sid: u8, leds: &[Rgb]) -> Re
             profile.led_count,
             profile.name,
             leds.len()
+        );
+    }
+    if profile.packet_size < 10 {
+        bail!(
+            "invalid Bragi packet_size {} for {}",
+            profile.packet_size,
+            profile.name
         );
     }
 
@@ -93,35 +109,36 @@ pub fn encode_frame_reports(profile: &BragiProfile, sid: u8, leds: &[Rgb]) -> Re
         frame.push(led.b);
     }
 
-    let max_payload = profile.packet_size.saturating_sub(4);
-    let first_cap = max_payload.saturating_sub(5); // 1 byte buffer + 4 bytes LE32 length
-    let cont_cap = max_payload.saturating_sub(1); // 1 byte buffer
+    let max_payload = profile.packet_size - 4;
+    let first_cap = max_payload - 5; // 1 byte buffer + 4 bytes LE32 length
+    let cont_cap = max_payload - 1; // 1 byte buffer
+    let report_len = 1 + profile.packet_size;
 
-    let mut reports = Vec::new();
+    let remaining_after_first = frame.len().saturating_sub(first_cap);
+    let total_reports = 1 + remaining_after_first.div_ceil(cont_cap);
+    let mut reports = Vec::with_capacity(total_reports);
+
     let first_len = frame.len().min(first_cap);
-    let mut first_payload = Vec::with_capacity(5 + first_len);
-    first_payload.push(0x00); // buffer 0
-    first_payload.extend_from_slice(&(frame.len() as u32).to_le_bytes());
-    first_payload.extend_from_slice(&frame[..first_len]);
-    reports.push(build_hidraw_report(
-        profile.packet_size,
-        sid,
-        CMD_WRITE_BEGIN,
-        &first_payload,
-    ));
+    let mut first = vec![0u8; report_len];
+    first[2] = 0x01;
+    first[3] = sid;
+    first[4] = CMD_WRITE_BEGIN;
+    first[5] = 0x00; // buffer 0
+    first[6..10].copy_from_slice(&(frame.len() as u32).to_le_bytes());
+    first[10..10 + first_len].copy_from_slice(&frame[..first_len]);
+    reports.push(first);
 
     let mut offset = first_len;
     while offset < frame.len() {
         let end = (offset + cont_cap).min(frame.len());
-        let mut payload = Vec::with_capacity(1 + (end - offset));
-        payload.push(0x00); // buffer 0
-        payload.extend_from_slice(&frame[offset..end]);
-        reports.push(build_hidraw_report(
-            profile.packet_size,
-            sid,
-            CMD_WRITE_CONTINUE,
-            &payload,
-        ));
+        let chunk_len = end - offset;
+        let mut cont = vec![0u8; report_len];
+        cont[2] = 0x01;
+        cont[3] = sid;
+        cont[4] = CMD_WRITE_CONTINUE;
+        cont[5] = 0x00; // buffer 0
+        cont[6..6 + chunk_len].copy_from_slice(&frame[offset..end]);
+        reports.push(cont);
         offset = end;
     }
 

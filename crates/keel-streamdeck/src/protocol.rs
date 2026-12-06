@@ -32,30 +32,28 @@ impl InputTracker {
         match kind {
             // Key states: 01 00 <count u16le> <state bytes...>
             0x00 if count == self.keys.len() && report.len() >= 4 + count => {
-                for (i, &byte) in report[4..4 + count].iter().enumerate() {
-                    if byte > 1 {
-                        return Vec::new();
-                    }
-                    let pressed = byte == 1;
-                    if pressed != self.keys[i] {
-                        self.keys[i] = pressed;
-                        events.push(if pressed {
-                            DeckEvent::KeyPressed { key: i as u8 }
+                diff_binary_states(
+                    &mut self.keys,
+                    &report[4..4 + count],
+                    &mut events,
+                    |key, pressed| {
+                        if pressed {
+                            DeckEvent::KeyPressed { key }
                         } else {
-                            DeckEvent::KeyReleased { key: i as u8 }
-                        });
-                    }
-                }
+                            DeckEvent::KeyReleased { key }
+                        }
+                    },
+                );
             }
-            // Touchstrip (Stream Deck+): 01 02 <count> <subtype> <x u16le> <y u16le> ...
-            0x02 if report.len() >= 14 => {
+            // Touchstrip (Stream Deck+): 01 02 <count> <subtype> <x u16le> <y u16le> [<to_x> <to_y>]
+            0x02 if report.len() >= 10 => {
                 let subtype = report[4];
                 let x = u16::from_le_bytes([report[6], report[7]]);
                 let y = u16::from_le_bytes([report[8], report[9]]);
                 match subtype {
                     0x01 => events.push(DeckEvent::TouchTap { x, y, long: false }),
                     0x02 => events.push(DeckEvent::TouchTap { x, y, long: true }),
-                    0x03 => {
+                    0x03 if report.len() >= 14 => {
                         let to_x = u16::from_le_bytes([report[10], report[11]]);
                         let to_y = u16::from_le_bytes([report[12], report[13]]);
                         events.push(DeckEvent::TouchSwipe {
@@ -74,25 +72,23 @@ impl InputTracker {
                 let payload = &report[5..5 + self.dials.len()];
                 match subkind {
                     0x00 => {
-                        for (i, &byte) in payload.iter().enumerate() {
-                            if byte > 1 {
-                                return Vec::new();
-                            }
-                            let pressed = byte == 1;
-                            if pressed != self.dials[i] {
-                                self.dials[i] = pressed;
-                                events.push(if pressed {
-                                    DeckEvent::DialPressed { dial: i as u8 }
+                        diff_binary_states(
+                            &mut self.dials,
+                            payload,
+                            &mut events,
+                            |dial, pressed| {
+                                if pressed {
+                                    DeckEvent::DialPressed { dial }
                                 } else {
-                                    DeckEvent::DialReleased { dial: i as u8 }
-                                });
-                            }
-                        }
+                                    DeckEvent::DialReleased { dial }
+                                }
+                            },
+                        );
                     }
                     0x01 => {
                         for (i, &byte) in payload.iter().enumerate() {
                             let steps = byte as i8;
-                            if steps != 0 && steps.abs() <= 32 {
+                            if steps != 0 && steps.unsigned_abs() <= 32 {
                                 events.push(DeckEvent::DialRotated {
                                     dial: i as u8,
                                     steps,
@@ -112,24 +108,43 @@ impl InputTracker {
     /// Decode a Gen1 Mini input report: `01 <6 key state bytes>`.
     pub fn decode_gen1_mini(&mut self, report: &[u8]) -> Vec<DeckEvent> {
         let mut events = Vec::new();
-        if report.len() < 1 + self.keys.len() || report[0] != 0x01 {
+        let key_len = self.keys.len();
+        if report.len() < 1 + key_len || report[0] != 0x01 {
             return events;
         }
-        for (i, &byte) in report[1..1 + self.keys.len()].iter().enumerate() {
-            if byte > 1 {
-                return Vec::new();
-            }
-            let pressed = byte == 1;
-            if pressed != self.keys[i] {
-                self.keys[i] = pressed;
-                events.push(if pressed {
-                    DeckEvent::KeyPressed { key: i as u8 }
+        diff_binary_states(
+            &mut self.keys,
+            &report[1..1 + key_len],
+            &mut events,
+            |key, pressed| {
+                if pressed {
+                    DeckEvent::KeyPressed { key }
                 } else {
-                    DeckEvent::KeyReleased { key: i as u8 }
-                });
-            }
-        }
+                    DeckEvent::KeyReleased { key }
+                }
+            },
+        );
         events
+    }
+}
+
+/// Atomically validate and diff a binary `0/1` button or dial state array.
+/// If any byte is invalid (`> 1`), state is left untouched and no events are emitted.
+fn diff_binary_states(
+    state: &mut [bool],
+    payload: &[u8],
+    out: &mut Vec<DeckEvent>,
+    make_event: impl Fn(u8, bool) -> DeckEvent,
+) {
+    if !payload.iter().all(|&b| b <= 1) {
+        return;
+    }
+    for (i, &byte) in payload.iter().enumerate() {
+        let pressed = byte == 1;
+        if pressed != state[i] {
+            state[i] = pressed;
+            out.push(make_event(i as u8, pressed));
+        }
     }
 }
 
@@ -184,11 +199,11 @@ pub fn encode_gen2_key_image(key: u8, jpeg: &[u8]) -> Vec<[u8; OUTPUT_REPORT_SIZ
     const HEADER_LEN: usize = 8;
     const CHUNK_CAP: usize = OUTPUT_REPORT_SIZE - HEADER_LEN;
 
-    let mut out = Vec::new();
     if jpeg.is_empty() {
-        return out;
+        return Vec::new();
     }
     let total = jpeg.len().div_ceil(CHUNK_CAP);
+    let mut out = Vec::with_capacity(total);
     for (part, chunk) in jpeg.chunks(CHUNK_CAP).enumerate() {
         let mut pkt = [0u8; OUTPUT_REPORT_SIZE];
         pkt[0] = 0x02;
@@ -216,11 +231,11 @@ pub fn encode_gen2_screen_image(
     const HEADER_LEN: usize = 16;
     const CHUNK_CAP: usize = OUTPUT_REPORT_SIZE - HEADER_LEN;
 
-    let mut out = Vec::new();
     if jpeg.is_empty() || width == 0 || height == 0 {
-        return out;
+        return Vec::new();
     }
     let total = jpeg.len().div_ceil(CHUNK_CAP);
+    let mut out = Vec::with_capacity(total);
     for (part, chunk) in jpeg.chunks(CHUNK_CAP).enumerate() {
         let mut pkt = [0u8; OUTPUT_REPORT_SIZE];
         pkt[0] = 0x02;
@@ -245,11 +260,11 @@ pub fn encode_gen1_mini_key_image(key: u8, bmp: &[u8]) -> Vec<[u8; OUTPUT_REPORT
     const HEADER_LEN: usize = 16;
     const CHUNK_CAP: usize = OUTPUT_REPORT_SIZE - HEADER_LEN;
 
-    let mut out = Vec::new();
     if bmp.is_empty() {
-        return out;
+        return Vec::new();
     }
     let total = bmp.len().div_ceil(CHUNK_CAP);
+    let mut out = Vec::with_capacity(total);
     for (part, chunk) in bmp.chunks(CHUNK_CAP).enumerate() {
         let mut pkt = [0u8; OUTPUT_REPORT_SIZE];
         pkt[0] = 0x02;
@@ -336,5 +351,32 @@ mod tests {
         assert_eq!(mini_pkts[0][5], 3); // 1-based key index
         assert_eq!(mini_pkts[0][4], 0);
         assert_eq!(mini_pkts[19][4], 1);
+    }
+
+    #[test]
+    fn handles_i8_min_dial_and_atomic_invalid_key_report() {
+        let mut tracker = InputTracker::new(&GALLEON_100_SD);
+        // 0x80 (-128i8) must not panic or emit an out-of-range step
+        let bad_dial = [0x01, 0x03, 0x03, 0x00, 0x01, 0x80, 0x01];
+        assert_eq!(
+            tracker.decode_gen2(&bad_dial),
+            vec![DeckEvent::DialRotated { dial: 1, steps: 1 }]
+        );
+
+        // Corrupted key report with byte 0x02 later in payload must not mutate earlier keys
+        let mut corrupt = [0u8; 16];
+        corrupt[0] = 0x01;
+        corrupt[1] = 0x00;
+        corrupt[2] = 12;
+        corrupt[4] = 1;
+        corrupt[10] = 2; // invalid
+        assert!(tracker.decode_gen2(&corrupt).is_empty());
+
+        // Subsequent valid press on key 0 must still fire
+        corrupt[10] = 0;
+        assert_eq!(
+            tracker.decode_gen2(&corrupt),
+            vec![DeckEvent::KeyPressed { key: 0 }]
+        );
     }
 }

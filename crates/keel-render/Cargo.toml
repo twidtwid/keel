@@ -8,7 +8,6 @@ license.workspace = true
 anyhow.workspace = true
 chrono.workspace = true
 fontdue.workspace = true
-image.workspace = true
 jpeg-encoder.workspace = true
 keel-core.workspace = true
 resvg.workspace = true

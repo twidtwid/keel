@@ -1,7 +1,8 @@
+use crate::draw::{ThemeSurface, contrast_on, fill_rounded, rgb_to_color, stroke_rounded};
 use crate::font::{FontSet, draw_centered_text, measure_text};
 use keel_core::{OmarchyTheme, Rgb, ThemeMode};
 use std::path::Path;
-use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Stroke, Transform};
+use tiny_skia::{Pixmap, Transform};
 
 #[derive(Debug, Clone)]
 pub struct KeyTileModel<'a> {
@@ -26,96 +27,64 @@ pub fn render_key_tile(
     let sf = s as f32;
     let mut pixmap = Pixmap::new(s, s).expect("valid tile dimensions");
 
+    let surface = ThemeSurface::from_theme(theme);
     let accent = model.accent_override.unwrap_or(theme.accent);
-    let bg_outer = theme
-        .colors
-        .get("darker_background")
-        .copied()
-        .unwrap_or(theme.background);
     let card_bg = if model.pressed {
         accent
     } else if model.active {
         theme.selection.lerp(accent, 0.28)
     } else {
-        theme
-            .colors
-            .get("lighter_background")
-            .copied()
-            .unwrap_or(theme.selection)
+        surface.panel
     };
     let text_color = if model.pressed {
         contrast_on(accent)
     } else {
-        theme
-            .colors
-            .get("bright_foreground")
-            .copied()
-            .unwrap_or(theme.foreground)
+        surface.fg
     };
     let sub_color = if model.pressed {
         contrast_on(accent)
     } else {
-        theme
-            .colors
-            .get("dark_foreground")
-            .copied()
-            .unwrap_or(theme.muted)
+        surface.muted
     };
 
-    pixmap.fill(rgb_to_color(bg_outer));
+    pixmap.fill(rgb_to_color(surface.bg));
 
     // Rounded card inset
     let pad = (sf * 0.055).max(3.0);
     let radius = (sf * 0.14).max(6.0);
-    if let Some(path) = rounded_rect(pad, pad, sf - pad * 2.0, sf - pad * 2.0, radius) {
-        let mut paint = Paint::default();
-        paint.set_color(rgb_to_color(card_bg));
-        paint.anti_alias = true;
-        pixmap.fill_path(
-            &path,
-            &paint,
-            FillRule::Winding,
-            Transform::identity(),
-            None,
-        );
-
-        // Crisp accent/muted border
-        let border_color = if model.pressed || model.active {
-            accent
-        } else {
-            theme.muted.lerp(accent, 0.30)
-        };
-        let mut stroke_paint = Paint::default();
-        stroke_paint.set_color(rgb_to_color(border_color));
-        stroke_paint.anti_alias = true;
-        let stroke = Stroke {
-            width: (sf * 0.018).max(1.5),
-            ..Stroke::default()
-        };
-        pixmap.stroke_path(&path, &stroke_paint, &stroke, Transform::identity(), None);
-    }
+    let card_w = sf - pad * 2.0;
+    fill_rounded(&mut pixmap, pad, pad, card_w, card_w, radius, card_bg);
+    let border_color = if model.pressed || model.active {
+        accent
+    } else {
+        theme.muted.lerp(accent, 0.30)
+    };
+    stroke_rounded(
+        &mut pixmap,
+        (pad, pad, card_w, card_w),
+        radius,
+        border_color,
+        (sf * 0.018).max(1.5),
+    );
 
     // Accent bar along the top edge of the card
     let bar_w = sf * 0.36;
     let bar_h = (sf * 0.032).max(2.5);
     let bar_x = (sf - bar_w) * 0.5;
     let bar_y = pad + (sf * 0.065);
-    if let Some(bar_path) = rounded_rect(bar_x, bar_y, bar_w, bar_h, bar_h * 0.5) {
-        let mut paint = Paint::default();
-        paint.set_color(rgb_to_color(if model.pressed {
+    fill_rounded(
+        &mut pixmap,
+        bar_x,
+        bar_y,
+        bar_w,
+        bar_h,
+        bar_h * 0.5,
+        if model.pressed {
             contrast_on(accent)
         } else {
             accent
-        }));
-        paint.anti_alias = true;
-        pixmap.fill_path(
-            &bar_path,
-            &paint,
-            FillRule::Winding,
-            Transform::identity(),
-            None,
-        );
-    }
+        },
+    );
 
     // Optional SVG icon in the upper half
     let mut has_icon = false;
@@ -247,37 +216,4 @@ fn wrap_two_lines(font: &fontdue::Font, size: f32, text: &str, max_w: f32) -> Ve
     }
     let mid = words.len().div_ceil(2);
     vec![words[..mid].join(" "), words[mid..].join(" ")]
-}
-
-#[must_use]
-pub fn contrast_on(bg: Rgb) -> Rgb {
-    // Perceived luminance (Rec. 709)
-    let lum = 0.2126 * f32::from(bg.r) + 0.7152 * f32::from(bg.g) + 0.0722 * f32::from(bg.b);
-    if lum > 140.0 {
-        Rgb::new(0x13, 0x14, 0x1c)
-    } else {
-        Rgb::WHITE
-    }
-}
-
-#[must_use]
-pub fn rgb_to_color(rgb: Rgb) -> Color {
-    Color::from_rgba8(rgb.r, rgb.g, rgb.b, 255)
-}
-
-#[must_use]
-pub fn rounded_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Path> {
-    let r = r.min(w * 0.5).min(h * 0.5);
-    let mut pb = PathBuilder::new();
-    pb.move_to(x + r, y);
-    pb.line_to(x + w - r, y);
-    pb.quad_to(x + w, y, x + w, y + r);
-    pb.line_to(x + w, y + h - r);
-    pb.quad_to(x + w, y + h, x + w - r, y + h);
-    pb.line_to(x + r, y + h);
-    pb.quad_to(x, y + h, x, y + h - r);
-    pb.line_to(x, y + r);
-    pb.quad_to(x, y, x + r, y);
-    pb.close();
-    pb.finish()
 }

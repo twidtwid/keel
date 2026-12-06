@@ -12,13 +12,12 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
-const fn hidiocsfeature(len: usize) -> libc::c_ulong {
-    (((3u64) << 30) | ((len as u64) << 16) | ((b'H' as u64) << 8) | 0x06) as libc::c_ulong
+const fn hidiocsfeature(len: usize) -> libc::Ioctl {
+    (((3u64) << 30) | ((len as u64) << 16) | ((b'H' as u64) << 8) | 0x06) as libc::Ioctl
 }
 
 pub struct HidrawDeckDevice {
     spec: &'static DeckSpec,
-    path: PathBuf,
     serial: Option<String>,
     file: File,
     tracker: InputTracker,
@@ -95,16 +94,10 @@ impl HidrawDeckDevice {
 
         Ok(Self {
             spec,
-            path,
             serial,
             file,
             tracker: InputTracker::new(spec),
         })
-    }
-
-    #[must_use]
-    pub fn dev_path(&self) -> &Path {
-        &self.path
     }
 
     /// Reset the deck back to its standby logo (useful on clean shutdown).
@@ -123,31 +116,74 @@ impl HidrawDeckDevice {
 
     fn send_feature(&self, report: &mut [u8]) -> Result<()> {
         let req = hidiocsfeature(report.len());
-        // SAFETY: HIDIOCSFEATURE reads `report.len()` bytes starting at `report.as_mut_ptr()`.
-        let rc = unsafe { libc::ioctl(self.file.as_raw_fd(), req, report.as_mut_ptr()) };
-        if rc < 0 {
-            return Err(std::io::Error::last_os_error()).with_context(|| {
+        loop {
+            // SAFETY: HIDIOCSFEATURE reads `report.len()` bytes starting at `report.as_mut_ptr()`.
+            let rc = unsafe { libc::ioctl(self.file.as_raw_fd(), req, report.as_mut_ptr()) };
+            if rc >= 0 {
+                return Ok(());
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err).with_context(|| {
                 format!(
                     "HIDIOCSFEATURE(id=0x{:02x}, len={}) failed on {}",
-                    report[0],
+                    report.first().copied().unwrap_or(0),
                     report.len(),
                     self.spec.name
                 )
             });
         }
-        Ok(())
     }
 
     fn write_packets(&mut self, packets: &[[u8; 1024]]) -> Result<()> {
         let passes = if self.spec.double_flush { 2 } else { 1 };
         for _ in 0..passes {
             for pkt in packets {
-                self.file
-                    .write_all(pkt)
-                    .with_context(|| format!("hidraw output write failed on {}", self.spec.name))?;
+                self.write_hid_report(pkt)?;
             }
         }
         Ok(())
+    }
+
+    fn write_hid_report(&mut self, pkt: &[u8]) -> Result<()> {
+        for _ in 0..20 {
+            match self.file.write(pkt) {
+                Ok(n) if n == pkt.len() => return Ok(()),
+                Ok(n) => bail!(
+                    "short hidraw output write ({n}/{} bytes) on {}",
+                    pkt.len(),
+                    self.spec.name
+                ),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    let mut pfd = libc::pollfd {
+                        fd: self.file.as_raw_fd(),
+                        events: libc::POLLOUT,
+                        revents: 0,
+                    };
+                    // SAFETY: `pfd` is a valid stack `pollfd` struct.
+                    let rc = unsafe { libc::poll(&mut pfd, 1, 50) };
+                    if rc < 0 {
+                        let err = std::io::Error::last_os_error();
+                        if err.kind() == std::io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        return Err(err).context("poll(POLLOUT) on hidraw failed");
+                    }
+                    if rc == 0 {
+                        bail!("hidraw output write timed out on {}", self.spec.name);
+                    }
+                }
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!("hidraw output write failed on {}", self.spec.name)
+                    });
+                }
+            }
+        }
+        bail!("hidraw output write exceeded retries on {}", self.spec.name)
     }
 }
 

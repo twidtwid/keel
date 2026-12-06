@@ -176,7 +176,8 @@ impl Config {
         {
             return PathBuf::from(runtime).join("keel.sock");
         }
-        PathBuf::from("/tmp/keel.sock")
+        let user = std::env::var("USER").unwrap_or_else(|_| "user".to_string());
+        PathBuf::from(format!("/tmp/keel-{user}.sock"))
     }
 
     pub fn load_or_default(path: &Path) -> Result<Self> {
@@ -220,20 +221,29 @@ impl Config {
         }
     }
 
-    /// Return the configured `DeckConfig` for `slug`, falling back to sensible
-    /// built-in Omarchy pages and dial bindings tailored to each device's layout.
+    /// Return the configured `DeckConfig` for `slug`, merging custom `pages` and `dials`
+    /// independently over sensible built-in Omarchy defaults for each device's layout.
     #[must_use]
     pub fn deck_config_for(&self, slug: &str) -> DeckConfig {
+        let mut merged = builtin_deck_config(slug);
         if let Some(cfg) = self.decks.get(slug) {
-            if !cfg.pages.is_empty() || !cfg.dials.is_empty() {
-                return cfg.clone();
-            }
-            let mut merged = builtin_deck_config(slug);
             merged.enabled = cfg.enabled;
             merged.brightness = cfg.brightness;
-            return merged;
+            if !cfg.pages.is_empty() {
+                merged.pages = cfg.pages.clone();
+            }
+            if !cfg.dials.is_empty() {
+                merged.dials = cfg.dials.clone();
+            }
         }
-        builtin_deck_config(slug)
+        for page in &mut merged.pages {
+            for key in &mut page.keys {
+                if let Some(icon) = key.icon.as_mut() {
+                    *icon = expand_tilde(icon);
+                }
+            }
+        }
+        merged
     }
 }
 
@@ -825,5 +835,26 @@ mod tests {
 
         let unknown: Result<Config, _> = toml::from_str("[rgb]\nnot_a_key = true\n");
         assert!(unknown.is_err());
+    }
+
+    #[test]
+    fn partial_deck_override_preserves_builtin_pages_and_expands_tilde_icon() {
+        let raw = r#"
+[decks.stream-deck-plus]
+brightness = 60
+
+[[decks.stream-deck-plus.dials]]
+dial = 0
+title = "Custom"
+"#;
+        let cfg: Config = toml::from_str(raw).unwrap();
+        let merged = cfg.deck_config_for("stream-deck-plus");
+        assert_eq!(merged.brightness, 60);
+        assert_eq!(merged.dials.len(), 1);
+        assert_eq!(merged.dials[0].title, "Custom");
+        assert_eq!(merged.pages.len(), 2);
+
+        let expanded = expand_tilde(Path::new("~/icons/test.svg"));
+        assert!(!expanded.to_string_lossy().starts_with("~/"));
     }
 }

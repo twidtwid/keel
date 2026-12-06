@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use fontdue::{Font, FontSettings};
 use std::fs;
 use std::path::Path;
@@ -26,28 +26,36 @@ const REGULAR_CANDIDATES: &[&str] = &[
 
 impl FontSet {
     pub fn load_system() -> Result<Self> {
-        let regular_bytes = find_first_font(REGULAR_CANDIDATES)
-            .or_else(|| find_first_font(BOLD_CANDIDATES))
-            .ok_or_else(|| anyhow::anyhow!("no system TTF/OTF font found in /usr/share/fonts"))?;
-        let bold_bytes = find_first_font(BOLD_CANDIDATES).unwrap_or_else(|| regular_bytes.clone());
+        let regular_bytes = find_first_font(REGULAR_CANDIDATES);
+        let bold_bytes = find_first_font(BOLD_CANDIDATES);
+
+        let (regular_bytes, bold_bytes) = match (regular_bytes, bold_bytes) {
+            (Some(r), Some(b)) => (r, Some(b)),
+            (Some(r), None) => (r, None),
+            (None, Some(b)) => (b, None),
+            (None, None) => {
+                anyhow::bail!("no system TTF/OTF font found in /usr/share/fonts");
+            }
+        };
 
         let regular = Font::from_bytes(regular_bytes, FontSettings::default())
             .map_err(|e| anyhow::anyhow!("failed to parse regular font: {e}"))?;
-        let bold = Font::from_bytes(bold_bytes, FontSettings::default())
-            .map_err(|e| anyhow::anyhow!("failed to parse bold font: {e}"))?;
+        let bold = match bold_bytes {
+            Some(bytes) => Font::from_bytes(bytes, FontSettings::default())
+                .map_err(|e| anyhow::anyhow!("failed to parse bold font: {e}"))?,
+            None => regular.clone(),
+        };
         Ok(Self { regular, bold })
     }
 
     pub fn load_from_path(path: &Path) -> Result<Self> {
         let bytes =
             fs::read(path).with_context(|| format!("failed to read font at {}", path.display()))?;
-        let font = Font::from_bytes(bytes.clone(), FontSettings::default())
-            .map_err(|e| anyhow::anyhow!("failed to parse font: {e}"))?;
-        let bold = Font::from_bytes(bytes, FontSettings::default())
+        let font = Font::from_bytes(bytes, FontSettings::default())
             .map_err(|e| anyhow::anyhow!("failed to parse font: {e}"))?;
         Ok(Self {
+            bold: font.clone(),
             regular: font,
-            bold,
         })
     }
 }
@@ -138,9 +146,4 @@ pub fn draw_centered_text(
         baseline_y,
         color,
     );
-}
-
-#[allow(dead_code)]
-fn _unused_bail() -> Result<()> {
-    bail!("unused")
 }

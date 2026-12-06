@@ -8,8 +8,9 @@ use anyhow::{Result, bail};
 pub fn resolve_key_led(name: &str, led_count: usize) -> Result<usize> {
     let trimmed = name.trim();
     if let Some(raw) = trimmed
-        .strip_prefix("led:")
-        .or_else(|| trimmed.strip_prefix("LED:"))
+        .get(..4)
+        .filter(|p| p.eq_ignore_ascii_case("led:"))
+        .map(|_| &trimmed[4..])
     {
         let idx = parse_usize(raw)?;
         return check_bounds(idx, led_count, name);
@@ -100,6 +101,14 @@ pub fn resolve_key_led(name: &str, led_count: usize) -> Result<usize> {
         "left" | "leftarrow" => Some(0x50),
         "down" | "downarrow" => Some(0x51),
         "up" | "uparrow" => Some(0x52),
+        "lctrl" | "leftctrl" | "leftcontrol" => Some(0x69),
+        "lshift" | "leftshift" => Some(0x6a),
+        "lalt" | "leftalt" | "leftoption" => Some(0x6b),
+        "lmeta" | "leftmeta" | "lwin" | "leftwin" | "leftsuper" | "leftcmd" => Some(0x6c),
+        "rctrl" | "rightctrl" | "rightcontrol" => Some(0x6d),
+        "rshift" | "rightshift" => Some(0x6e),
+        "ralt" | "rightalt" | "rightoption" => Some(0x6f),
+        "rmeta" | "rightmeta" | "rwin" | "rightwin" | "rightsuper" | "rightcmd" => Some(0x70),
         _ => None,
     };
 

@@ -42,6 +42,32 @@ pub const fn build_control_report(report_id: u8, autonomous: bool) -> [u8; 2] {
     [report_id, if autonomous { 1 } else { 0 }]
 }
 
+/// Fill a single 51-byte `LampMultiUpdateReport` stack buffer (up to 8 lamps, zero allocations).
+pub fn fill_multi_update_report(
+    buf: &mut [u8; MULTI_UPDATE_REPORT_SIZE],
+    report_id: u8,
+    base_lamp_id: usize,
+    chunk: &[Rgb],
+    is_final: bool,
+) {
+    buf.fill(0);
+    buf[0] = report_id;
+    buf[1] = chunk.len().min(MAX_LAMPS_PER_MULTI_UPDATE) as u8;
+    buf[2] = u8::from(is_final);
+
+    for (slot, rgb) in chunk.iter().take(MAX_LAMPS_PER_MULTI_UPDATE).enumerate() {
+        let lamp_id = (base_lamp_id + slot) as u16;
+        let id_off = 3 + slot * 2;
+        buf[id_off..id_off + 2].copy_from_slice(&lamp_id.to_le_bytes());
+
+        let col_off = 19 + slot * 4;
+        buf[col_off] = rgb.r;
+        buf[col_off + 1] = rgb.g;
+        buf[col_off + 2] = rgb.b;
+        buf[col_off + 3] = 0xff; // full intensity channel
+    }
+}
+
 /// Build one or more 51-byte `LampMultiUpdateReport` packets (8 lamps per report).
 /// Sets the `UpdateComplete` flag (`0x01`) on the final packet.
 #[must_use]
@@ -57,26 +83,13 @@ pub fn build_multi_update_reports(
 
     for (chunk_idx, chunk) in leds.chunks(MAX_LAMPS_PER_MULTI_UPDATE).enumerate() {
         let mut buf = [0u8; MULTI_UPDATE_REPORT_SIZE];
-        buf[0] = report_id;
-        buf[1] = chunk.len() as u8;
-        buf[2] = if chunk_idx + 1 == total_chunks {
-            0x01
-        } else {
-            0x00
-        };
-
-        let base_id = chunk_idx * MAX_LAMPS_PER_MULTI_UPDATE;
-        for (slot, rgb) in chunk.iter().enumerate() {
-            let lamp_id = (base_id + slot) as u16;
-            let id_off = 3 + slot * 2;
-            buf[id_off..id_off + 2].copy_from_slice(&lamp_id.to_le_bytes());
-
-            let col_off = 19 + slot * 4;
-            buf[col_off] = rgb.r;
-            buf[col_off + 1] = rgb.g;
-            buf[col_off + 2] = rgb.b;
-            buf[col_off + 3] = 0xff; // full intensity channel
-        }
+        fill_multi_update_report(
+            &mut buf,
+            report_id,
+            chunk_idx * MAX_LAMPS_PER_MULTI_UPDATE,
+            chunk,
+            chunk_idx + 1 == total_chunks,
+        );
         out.push(buf);
     }
 

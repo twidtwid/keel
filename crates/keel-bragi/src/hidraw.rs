@@ -1,10 +1,10 @@
 use crate::profile::{BragiProfile, PROFILES};
 use crate::protocol::{
     CMD_CLOSE_BUFFER, CMD_OPEN_FILE, CMD_READ_PROPERTY, CMD_SESSION, CMD_WRITE_BEGIN,
-    CMD_WRITE_CONTINUE, CMD_WRITE_PROPERTY, MODE_HOST_CONTROLLED, MODE_ONBOARD,
-    PROP_FIRMWARE_VERSION, ReplyMatch, STATUS_SESSION_EXPIRED, classify_reply, close_buffer_report,
-    encode_frame_reports, open_live_file_report, parse_firmware_version, parse_session_id,
-    read_property_report, set_operating_mode_report, start_session_report, stop_session_report,
+    CMD_WRITE_CONTINUE, CMD_WRITE_PROPERTY, OperatingMode, PROP_FIRMWARE_VERSION, ReplyMatch,
+    STATUS_SESSION_EXPIRED, classify_reply, close_buffer_report, encode_frame_reports,
+    open_live_file_report, parse_firmware_version, parse_session_id, read_property_report,
+    set_operating_mode_report, start_session_report, stop_session_report,
 };
 use anyhow::{Context, Result, bail};
 use keel_core::{DeviceId, Rgb, RgbDevice, RgbKind, RgbSpec};
@@ -121,21 +121,20 @@ impl HidrawBragiDevice {
     }
 
     #[must_use]
-    pub fn dev_path(&self) -> &Path {
-        &self.path
-    }
-
-    #[must_use]
     pub fn is_yielded(&self) -> bool {
         self.yield_until.is_some_and(|until| Instant::now() < until)
     }
 
     fn drain(&mut self) {
-        let mut buf = [0u8; 256];
-        loop {
+        let mut buf = vec![0u8; self.profile.packet_size.max(256)];
+        for _ in 0..64 {
             let mut fds = [PollFd::new(self.file.as_fd(), PollFlags::POLLIN)];
             match poll(&mut fds, PollTimeout::ZERO) {
                 Ok(n) if n > 0 => {
+                    let revents = fds[0].revents().unwrap_or(PollFlags::empty());
+                    if !revents.contains(PollFlags::POLLIN) {
+                        break;
+                    }
                     if self.file.read(&mut buf).unwrap_or(0) == 0 {
                         break;
                     }
@@ -145,40 +144,60 @@ impl HidrawBragiDevice {
         }
     }
 
-    fn xfer(&mut self, report: &[u8], expected_cmd: u8) -> Result<Vec<u8>> {
+    fn xfer_reply(&mut self, report: &[u8], expected_cmd: u8) -> Result<(ReplyMatch, Vec<u8>)> {
         self.file
             .write_all(report)
             .with_context(|| format!("hidraw write failed on {}", self.path.display()))?;
 
         let deadline = Instant::now() + REPLY_TIMEOUT;
-        let mut buf = [0u8; 256];
+        let mut buf = vec![0u8; self.profile.packet_size.max(256)];
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 bail!("timeout waiting for Bragi reply to cmd 0x{expected_cmd:02x}");
             }
-            let timeout_ms = remaining.as_millis().min(u16::MAX as u128) as u16;
+            let timeout_ms = remaining.as_millis().clamp(1, u16::MAX as u128) as u16;
             let mut fds = [PollFd::new(self.file.as_fd(), PollFlags::POLLIN)];
-            let ready =
-                poll(&mut fds, PollTimeout::from(timeout_ms)).context("poll on hidraw failed")?;
+            let ready = match poll(&mut fds, PollTimeout::from(timeout_ms)) {
+                Ok(n) => n,
+                Err(nix::errno::Errno::EINTR) => continue,
+                Err(err) => return Err(err).context("poll on hidraw failed"),
+            };
             if ready == 0 {
                 bail!("timeout waiting for Bragi reply to cmd 0x{expected_cmd:02x}");
             }
-            let n = self.file.read(&mut buf).context("hidraw read failed")?;
-            if n == 0 {
-                continue;
+            let revents = fds[0].revents().unwrap_or(PollFlags::empty());
+            if revents.intersects(PollFlags::POLLHUP | PollFlags::POLLERR | PollFlags::POLLNVAL)
+                && !revents.contains(PollFlags::POLLIN)
+            {
+                bail!("hidraw disconnected on {}", self.path.display());
             }
-            let reply = &buf[..n];
-            match classify_reply(reply, expected_cmd) {
-                ReplyMatch::Ok => return Ok(reply.to_vec()),
-                ReplyMatch::Error(status) => {
-                    bail!("Bragi cmd 0x{expected_cmd:02x} returned error status 0x{status:02x}");
-                }
-                ReplyMatch::Unsolicited(other_cmd) => {
-                    bail!(
-                        "unsolicited Bragi traffic (cmd 0x{other_cmd:02x} while expecting 0x{expected_cmd:02x}) — yielding to other host"
-                    );
-                }
+            let n = match self.file.read(&mut buf) {
+                Ok(0) => bail!("hidraw EOF on {}", self.path.display()),
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e).context("hidraw read failed"),
+            };
+            let reply = buf[..n].to_vec();
+            let class = classify_reply(&reply, expected_cmd);
+            return Ok((class, reply));
+        }
+    }
+
+    fn xfer(&mut self, report: &[u8], expected_cmd: u8) -> Result<Vec<u8>> {
+        let (class, reply) = self.xfer_reply(report, expected_cmd)?;
+        match class {
+            ReplyMatch::Ok => Ok(reply),
+            ReplyMatch::Error(status) => {
+                bail!("Bragi cmd 0x{expected_cmd:02x} returned error status 0x{status:02x}");
+            }
+            ReplyMatch::Unsolicited(other_cmd) => {
+                // Another host (e.g. Corsair Web Hub) is actively talking on the bus.
+                // Back off silently without writing teardown packets over its session.
+                self.set_yield_backoff();
+                bail!(
+                    "unsolicited Bragi traffic (cmd 0x{other_cmd:02x} while expecting 0x{expected_cmd:02x}) — yielding to other host"
+                );
             }
         }
     }
@@ -192,7 +211,8 @@ impl HidrawBragiDevice {
             } else {
                 CMD_WRITE_CONTINUE
             };
-            match self.xfer_raw(report, cmd)? {
+            let (class, _) = self.xfer_reply(report, cmd)?;
+            match class {
                 ReplyMatch::Ok => {}
                 ReplyMatch::Error(STATUS_SESSION_EXPIRED) => {
                     return Ok(WriteOutcome::SessionExpired);
@@ -201,7 +221,7 @@ impl HidrawBragiDevice {
                     bail!("Bragi cmd 0x{cmd:02x} returned error status 0x{status:02x}");
                 }
                 ReplyMatch::Unsolicited(_) => {
-                    self.trigger_yield();
+                    self.set_yield_backoff();
                     return Ok(WriteOutcome::Yielded);
                 }
             }
@@ -209,35 +229,12 @@ impl HidrawBragiDevice {
         Ok(WriteOutcome::Ok)
     }
 
-    fn xfer_raw(&mut self, report: &[u8], expected_cmd: u8) -> Result<ReplyMatch> {
-        self.file
-            .write_all(report)
-            .with_context(|| format!("hidraw write failed on {}", self.path.display()))?;
-
-        let deadline = Instant::now() + REPLY_TIMEOUT;
-        let mut buf = [0u8; 256];
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                bail!("timeout waiting for Bragi reply to cmd 0x{expected_cmd:02x}");
-            }
-            let timeout_ms = remaining.as_millis().min(u16::MAX as u128) as u16;
-            let mut fds = [PollFd::new(self.file.as_fd(), PollFlags::POLLIN)];
-            let ready =
-                poll(&mut fds, PollTimeout::from(timeout_ms)).context("poll on hidraw failed")?;
-            if ready == 0 {
-                bail!("timeout waiting for Bragi reply to cmd 0x{expected_cmd:02x}");
-            }
-            let n = self.file.read(&mut buf).context("hidraw read failed")?;
-            if n == 0 {
-                continue;
-            }
-            return Ok(classify_reply(&buf[..n], expected_cmd));
-        }
-    }
-
-    fn trigger_yield(&mut self) {
-        let _ = self.release();
+    /// Politely yield local host state to another controller (e.g. Corsair Web Hub)
+    /// without transmitting disruptive teardown packets over its active session.
+    fn set_yield_backoff(&mut self) {
+        self.sid = None;
+        self.in_host_mode = false;
+        self.buffer_open = false;
         self.yield_until = Some(Instant::now() + WEB_HUB_YIELD_BACKOFF);
     }
 }
@@ -278,19 +275,25 @@ impl RgbDevice for HidrawBragiDevice {
             .ok_or_else(|| anyhow::anyhow!("Bragi session start returned no session ID"))?;
         self.sid = Some(sid);
 
-        let mode = set_operating_mode_report(self.profile.packet_size, sid, MODE_HOST_CONTROLLED);
+        let mode =
+            set_operating_mode_report(self.profile.packet_size, sid, OperatingMode::HostControlled);
         if let Err(err) = self.xfer(&mode, CMD_WRITE_PROPERTY) {
-            let _ = self.release();
+            if !self.is_yielded() {
+                let _ = self.release();
+            }
             return Err(err);
         }
         self.in_host_mode = true;
 
         let open = open_live_file_report(self.profile.packet_size, sid, self.profile.live_file_id);
         if let Err(err) = self.xfer(&open, CMD_OPEN_FILE) {
-            let _ = self.release();
+            if !self.is_yielded() {
+                let _ = self.release();
+            }
             return Err(err);
         }
         self.buffer_open = true;
+        self.yield_until = None;
         Ok(())
     }
 
@@ -332,8 +335,8 @@ impl RgbDevice for HidrawBragiDevice {
         if self.buffer_open {
             let close = close_buffer_report(self.profile.packet_size, sid);
             if matches!(
-                self.xfer_raw(&close, CMD_CLOSE_BUFFER),
-                Ok(ReplyMatch::Error(STATUS_SESSION_EXPIRED))
+                self.xfer_reply(&close, CMD_CLOSE_BUFFER),
+                Ok((ReplyMatch::Error(STATUS_SESSION_EXPIRED), _))
             ) {
                 let mut rand4 = [0u8; 4];
                 if getrandom::fill(&mut rand4).is_ok() {
@@ -343,7 +346,7 @@ impl RgbDevice for HidrawBragiDevice {
                     {
                         sid = new_sid;
                         let close2 = close_buffer_report(self.profile.packet_size, sid);
-                        let _ = self.xfer_raw(&close2, CMD_CLOSE_BUFFER);
+                        let _ = self.xfer_reply(&close2, CMD_CLOSE_BUFFER);
                     }
                 }
             }
@@ -352,7 +355,8 @@ impl RgbDevice for HidrawBragiDevice {
 
         let mut first_err: Option<anyhow::Error> = None;
         if self.in_host_mode {
-            let mode = set_operating_mode_report(self.profile.packet_size, sid, MODE_ONBOARD);
+            let mode =
+                set_operating_mode_report(self.profile.packet_size, sid, OperatingMode::Onboard);
             if let Err(err) = self.xfer(&mode, CMD_WRITE_PROPERTY) {
                 first_err.get_or_insert(err);
             }
@@ -384,11 +388,26 @@ impl RgbDevice for HidrawBragiDevice {
         }
         let mut fds = [PollFd::new(self.file.as_fd(), PollFlags::POLLIN)];
         if poll(&mut fds, PollTimeout::ZERO).unwrap_or(0) > 0 {
-            self.drain();
-            self.trigger_yield();
-            return Ok(true);
+            let revents = fds[0].revents().unwrap_or(PollFlags::empty());
+            if revents.intersects(PollFlags::POLLHUP | PollFlags::POLLERR | PollFlags::POLLNVAL)
+                && !revents.contains(PollFlags::POLLIN)
+            {
+                self.sid = None;
+                self.in_host_mode = false;
+                self.buffer_open = false;
+                bail!("{} disconnected", self.spec.name);
+            }
+            if revents.contains(PollFlags::POLLIN) {
+                self.drain();
+                self.set_yield_backoff();
+                return Ok(true);
+            }
         }
         Ok(false)
+    }
+
+    fn yield_until(&self) -> Option<Instant> {
+        self.yield_until.filter(|&until| Instant::now() < until)
     }
 }
 

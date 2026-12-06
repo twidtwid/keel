@@ -31,7 +31,7 @@ Thanks for your interest in contributing to `keel`!
 Run the full check suite (matching CI):
 
 ```bash
-cargo fmt --check
+cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```

@@ -20,11 +20,28 @@ impl LampArrayReportIds {
     pub fn parse_hid_descriptor(desc: &[u8]) -> Result<Self> {
         let mut usage_page: u32 = 0;
         let mut current_report_id: Option<u8> = None;
+        let mut pending_usage: Option<u32> = None;
 
         let mut attributes: Option<u8> = None;
         let mut multi_update: Option<u8> = None;
         let mut range_update: Option<u8> = None;
         let mut control: Option<u8> = None;
+
+        let mut assign = |usage: u32, rid: u8| match usage {
+            USAGE_ATTRIBUTES_REPORT => {
+                attributes.get_or_insert(rid);
+            }
+            USAGE_MULTI_UPDATE_REPORT => {
+                multi_update.get_or_insert(rid);
+            }
+            USAGE_RANGE_UPDATE_REPORT => {
+                range_update.get_or_insert(rid);
+            }
+            USAGE_CONTROL_REPORT => {
+                control.get_or_insert(rid);
+            }
+            _ => {}
+        };
 
         let mut i = 0;
         while i < desc.len() {
@@ -63,19 +80,29 @@ impl LampArrayReportIds {
                     // Global: Report ID
                     if let Ok(id) = u8::try_from(val) {
                         current_report_id = Some(id);
+                        if let Some(usage) = pending_usage.take() {
+                            assign(usage, id);
+                        }
                     }
                 }
                 0x08 if usage_page == USAGE_PAGE_LIGHTING => {
-                    // Local: Usage
+                    // Local: Usage (supports Report ID appearing either before or after Usage)
                     if let Some(rid) = current_report_id {
-                        match val {
-                            USAGE_ATTRIBUTES_REPORT => attributes.get_or_insert(rid),
-                            USAGE_MULTI_UPDATE_REPORT => multi_update.get_or_insert(rid),
-                            USAGE_RANGE_UPDATE_REPORT => range_update.get_or_insert(rid),
-                            USAGE_CONTROL_REPORT => control.get_or_insert(rid),
-                            _ => &mut 0,
-                        };
+                        assign(val, rid);
+                    } else if matches!(
+                        val,
+                        USAGE_ATTRIBUTES_REPORT
+                            | USAGE_MULTI_UPDATE_REPORT
+                            | USAGE_RANGE_UPDATE_REPORT
+                            | USAGE_CONTROL_REPORT
+                    ) {
+                        pending_usage = Some(val);
                     }
+                }
+                0xc0 => {
+                    // Main: End Collection — clear current Report ID scope for next logical report
+                    current_report_id = None;
+                    pending_usage = None;
                 }
                 _ => {}
             }

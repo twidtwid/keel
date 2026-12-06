@@ -138,8 +138,8 @@ impl BragiKeySource {
             .collect();
         names.sort();
 
-        let mut event_path: Option<PathBuf> = None;
-        let mut kbd_path: Option<PathBuf> = None;
+        let mut event_match: Option<(PathBuf, Option<PathBuf>)> = None;
+        let mut kbd_candidates: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
 
         for name in names {
             let sys = Path::new("/sys/class/hidraw").join(&name).join("device");
@@ -156,14 +156,23 @@ impl BragiKeySource {
             let Ok(desc) = fs::read(sys.join("report_descriptor")) else {
                 continue;
             };
-            if desc.starts_with(EVENT_DESC_PREFIX) && event_path.is_none() {
-                event_path = Some(PathBuf::from("/dev").join(&name));
-            } else if desc.starts_with(KBD_DESC_PREFIX) && kbd_path.is_none() {
-                kbd_path = Some(PathBuf::from("/dev").join(&name));
+            // USB parent device path (`../..` from hid device) ensures MI_02 and MI_00
+            // belong to the same physical keyboard even when multiple keyboards exist.
+            let usb_parent = fs::canonicalize(sys.join("../..")).ok();
+            let dev_path = PathBuf::from("/dev").join(&name);
+            if desc.starts_with(EVENT_DESC_PREFIX) && event_match.is_none() {
+                event_match = Some((dev_path, usb_parent));
+            } else if desc.starts_with(KBD_DESC_PREFIX) {
+                kbd_candidates.push((dev_path, usb_parent));
             }
         }
 
-        let event_path = event_path?;
+        let (event_path, event_parent) = event_match?;
+        let kbd_path = kbd_candidates
+            .iter()
+            .find(|(_, parent)| event_parent.is_some() && *parent == event_parent)
+            .or_else(|| kbd_candidates.first())
+            .map(|(p, _)| p.clone());
         match Self::open(&event_path, kbd_path.as_deref()) {
             Ok(src) => Some(src),
             Err(err) => {
@@ -209,7 +218,11 @@ impl BragiKeySource {
 
     pub fn drain(&mut self) {
         let mut buf = [0u8; 128];
-        while self.event_file.read(&mut buf).unwrap_or(0) > 0 {}
+        for _ in 0..128 {
+            if self.event_file.read(&mut buf).unwrap_or(0) == 0 {
+                break;
+            }
+        }
         self.poll_std_modifiers();
     }
 
@@ -217,7 +230,7 @@ impl BragiKeySource {
     pub fn poll_std_modifiers(&mut self) -> u8 {
         if let Some(kbd) = &mut self.kbd_observer {
             let mut buf = [0u8; 64];
-            for _ in 0..32 {
+            for _ in 0..128 {
                 match kbd.read(&mut buf) {
                     Ok(n) if n >= 2 && buf[0] == 0x01 => {
                         self.last_std_modifiers = buf[1];
@@ -239,7 +252,7 @@ impl BragiKeySource {
             .is_some_and(|bit| (self.last_std_modifiers & bit) != 0)
     }
 
-    pub fn read_events(&mut self) -> Vec<BragiKeyEvent> {
+    pub fn read_events(&mut self) -> Result<Vec<BragiKeyEvent>> {
         self.poll_std_modifiers();
         let mut out = Vec::new();
         let mut buf = [0u8; 128];
@@ -248,10 +261,12 @@ impl BragiKeySource {
                 Ok(n) if n >= 64 => out.extend(self.tracker.decode(&buf[..n])),
                 Ok(0) => break,
                 Ok(_) => {}
-                Err(_) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e).context("Bragi key event hidraw read failed"),
             }
         }
-        out
+        Ok(out)
     }
 }
 

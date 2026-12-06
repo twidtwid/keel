@@ -214,14 +214,20 @@ fn reset_child_signals(cmd: &mut Command) {
 fn spawn_detached(mut cmd: Command) {
     reap_children();
     reset_child_signals(&mut cmd);
-    if let Ok(child) = cmd
+    match cmd
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        && let Ok(mut list) = spawned_children().lock()
     {
-        list.push(child);
+        Ok(child) => {
+            if let Ok(mut list) = spawned_children().lock() {
+                list.push(child);
+            }
+        }
+        Err(err) => {
+            eprintln!("keel: failed to spawn {:?}: {err}", cmd.get_program());
+        }
     }
 }
 
@@ -370,8 +376,7 @@ fn read_pactl_sink_volume(sink: &str) -> Option<(Option<u8>, bool)> {
         return None;
     }
     let vol_text = String::from_utf8_lossy(&vol_out.stdout);
-    let first_line = vol_text.lines().next().unwrap_or("");
-    let pct = parse_pactl_peak_percent(first_line);
+    let pct = parse_pactl_peak_percent(&vol_text);
 
     let mut mute_cmd = Command::new("pactl");
     mute_cmd.env("LC_ALL", "C").args(["get-sink-mute", sink]);
@@ -447,5 +452,9 @@ mod tests {
         let line =
             "Volume: front-left: 44564 /  68% / -10.05 dB,   front-right: 45875 /  70% / -9.30 dB";
         assert_eq!(parse_pactl_peak_percent(line), Some(70));
+
+        // Multi-line surround output (5.1/7.1)
+        let surround = "Volume: front-left: 32768 /  50% / -18.06 dB,\n        rear-right: 52428 /  80% / -5.81 dB\n        balance 0.00";
+        assert_eq!(parse_pactl_peak_percent(surround), Some(80));
     }
 }

@@ -15,22 +15,33 @@ pub fn encode_for_deck(
 }
 
 /// Encode a `Pixmap` (premultiplied RGBA) to baseline JPEG.
+///
+/// Uses a zero-copy `ColorType::Rgba` fast path whenever every pixel is opaque
+/// (which holds for all rendered Stream Deck tiles and screens), avoiding an
+/// intermediate RGB buffer allocation and full-frame demultiply pass.
 pub fn encode_jpeg(pixmap: &Pixmap, quality: u8) -> Result<Vec<u8>> {
-    let w = pixmap.width();
-    let h = pixmap.height();
-    let mut rgb = Vec::with_capacity((w * h * 3) as usize);
-    for px in pixmap.pixels() {
-        let c = px.demultiply();
-        rgb.push(c.red());
-        rgb.push(c.green());
-        rgb.push(c.blue());
-    }
-
-    let mut out = Vec::new();
+    let w = pixmap.width() as u16;
+    let h = pixmap.height() as u16;
+    let mut out = Vec::with_capacity(((pixmap.width() * pixmap.height()) / 8) as usize);
     let encoder = jpeg_encoder::Encoder::new(&mut out, quality);
-    encoder
-        .encode(&rgb, w as u16, h as u16, jpeg_encoder::ColorType::Rgb)
-        .context("JPEG encoding failed")?;
+
+    let all_opaque = pixmap.pixels().iter().all(|px| px.alpha() == 255);
+    if all_opaque {
+        encoder
+            .encode(pixmap.data(), w, h, jpeg_encoder::ColorType::Rgba)
+            .context("JPEG encoding failed")?;
+    } else {
+        let mut rgb = Vec::with_capacity((pixmap.width() * pixmap.height() * 3) as usize);
+        for px in pixmap.pixels() {
+            let c = px.demultiply();
+            rgb.push(c.red());
+            rgb.push(c.green());
+            rgb.push(c.blue());
+        }
+        encoder
+            .encode(&rgb, w, h, jpeg_encoder::ColorType::Rgb)
+            .context("JPEG encoding failed")?;
+    }
     Ok(out)
 }
 
