@@ -29,13 +29,12 @@ Use this runbook when adding or debugging hardware drivers in `keel`. Read
    done
    ```
    - Control endpoint prefix: `06 42 ff 09 01` (`0xFF42/0x01`)
-   - Vendor key event endpoint prefix: `06 42 ff 09 02` (`0xFF42/0x02`)
 2. Add a `BragiProfile` entry in `crates/keel-bragi/src/profile.rs` (VID, PID, LED count, packet size, live volatile file ID).
 3. Add or verify LED indices, 2D `(x, y)` coordinates, and `KeyZone` classification in `crates/keel-bragi/src/keymap.rs`.
-4. Add `hidraw`, `usb`, and `SUBSYSTEM=="input", KERNEL=="event*"` `TAG+="uaccess"` rules in `packaging/70-keel.rules` (the `input/event*` rule is required for unified `evdev` passthrough).
+4. Add `hidraw` + `usb` `TAG+="uaccess"` rules in `packaging/70-keel.rules`.
 5. Keep Bragi v1.5 quirks intact:
    - Transparently re-open a session on `STATUS_SESSION_EXPIRED` (`0x06`) in both `write_frame()` and `release()`.
-   - Never drop `MI_02` → `uinput` suppression checks (`std_hid_already_has()` across both NKRO `Report ID 0x01` and 6KRO `Report ID 0x08`), always pair `MI_02` with the same USB parent's `MI_00`, and keep `EvdevPassthrough` unified on the same `uinput` virtual keyboard so held modifiers share one `xkb_state`.
+   - Yield politely for 60 s without writing teardown packets when unsolicited IN replies indicate Corsair Web Hub is active.
 6. Add frame-encoding and key-resolution unit tests in `crates/keel-bragi/src/protocol.rs` and `keymap.rs`.
 
 ## Adding a HID LampArray peripheral (`keel-lamparray`)

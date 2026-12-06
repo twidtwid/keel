@@ -32,11 +32,6 @@ pub struct RgbConfig {
     pub color: String,
     pub brightness: u8,
     pub dial_rings: bool,
-    /// Forward Bragi MI_02 vendor key events to `uinput` while holding host mode (`mode 2`).
-    /// Preserves Web Hub onboard remaps (such as macOS Command/Option swap) that Corsair
-    /// firmware suppresses from the standard USB keyboard endpoint during host lighting.
-    /// Keys that still arrive on standard USB HID are never double-emitted.
-    pub host_key_remaps: BTreeMap<String, String>,
 }
 
 impl Default for RgbConfig {
@@ -47,7 +42,6 @@ impl Default for RgbConfig {
             color: "#7aa2f7".to_string(),
             brightness: 85,
             dial_rings: true,
-            host_key_remaps: BTreeMap::new(),
         }
     }
 }

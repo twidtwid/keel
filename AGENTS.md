@@ -11,8 +11,8 @@ If the user pointed you at this repository to install, configure, customize, or 
 3. Follow these user-setup guardrails:
    - Never run `keel daemon` as `root`; always install and run `keel.service` as a user systemd unit with `packaging/70-keel.rules`.
    - Never overwrite an existing `~/.config/keel/config.toml` without asking.
-   - Ask the user before configuring `[rgb.host_key_remaps]` (e.g. macOS Command/Option swaps) or editing `~/.config/hypr/bindings.lua`.
-   - Validate config changes with `keel check` and Hyprland binding changes with `hyprctl reload && hyprctl configerrors`.
+   - Ask the user before editing `~/.config/hypr/input.lua` or `~/.config/hypr/bindings.lua`. If a Corsair keyboard has onboard Web Hub key remaps that disappear in Bragi host mode (`mode 2`), advise resetting Corsair Web Hub to factory defaults and using OS-level remaps (per-device XKB `hl.device(...)` in `~/.config/hypr/input.lua` on Omarchy, Modifier Keys on macOS).
+   - Validate config changes with `keel check` and Hyprland Lua changes with `hyprctl reload && hyprctl configerrors`.
 
 ## Developing or modifying `keel`
 

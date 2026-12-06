@@ -4,9 +4,8 @@ description: >-
   Install, operate, customize, script, and troubleshoot the keel Corsair RGB,
   HID LampArray, and Stream Deck daemon on an Omarchy desktop. Use when asked
   to install keel, change keyboard RGB mode/style/brightness, trigger RGB pulses
-  or key highlights, customize Stream Deck pages/dials/notifications, configure
-  Bragi host-mode key remaps, bind Hyprland keys to keel, or diagnose
-  keel.service.
+  or key highlights, customize Stream Deck pages/dials/notifications, bind
+  Hyprland keys to keel, or diagnose keel.service.
 ---
 
 # Keel Desktop Control & Setup (Omarchy)
@@ -55,15 +54,10 @@ keel reload
 
 ## Configuration & hot-reload (`~/.config/keel/config.toml`)
 
-- Most changes hot-reload automatically via `inotify` on save (`rgb.mode`, `rgb.style`, `rgb.color`, `rgb.brightness`, `rgb.host_key_remaps`, `omarchy.theme_file`, and per-deck `brightness`, `pages`, `dials`).
+- Most changes hot-reload automatically via `inotify` on save (`rgb.mode`, `rgb.style`, `rgb.color`, `rgb.brightness`, `omarchy.theme_file`, and per-deck `brightness`, `pages`, `dials`).
 - Changes to `rgb.dial_rings` or `decks.<slug>.enabled` require `systemctl --user restart keel.service`.
 - Full schema (custom pages, dials, SVG icons, and all 11 action types): [docs/CONFIGURATION.md](../../../docs/CONFIGURATION.md).
-- **Preserving Corsair Web Hub onboard remaps (e.g. macOS Command/Option swap):** Add `[rgb.host_key_remaps]` to `~/.config/keel/config.toml` so suppressed keys are bridged cleanly from vendor `MI_02` to `uinput` alongside unified `evdev` passthrough without touching keyboard flash:
-  ```toml
-  [rgb.host_key_remaps]
-  left-alt = "left-meta"
-  left-meta = "left-alt"
-  ```
+- **Mac keycaps / key remaps:** Keep Corsair Web Hub key assignments at factory defaults (Bragi `mode 2` firmware suppresses onboard Web Hub remaps from standard USB HID). Configure swaps at the OS level instead—on Omarchy via a per-device `hl.device({ name = "corsair-...", kb_options = "omarchy:shift_caps_compose,altwin:swap_lalt_lwin" })` rule in `~/.config/hypr/input.lua` (leaves Apple/built-in keyboards untouched), and on macOS via *System Settings → Keyboard → Modifier Keys*.
 - **Visual verification:** After customizing Stream Deck pages or dials, render an offline preview (`keel preview --device <slug> --out /tmp/preview.png`) to confirm labels and icons fit cleanly.
 
 ## Diagnostics & troubleshooting
@@ -74,7 +68,8 @@ journalctl --user -u keel.service -n 30 --no-pager
 lsusb | grep -iE '1b1c|0fd9'
 ```
 
-- **Permission denied on `hidraw`, `usb`, `input/event*`, or `uinput`:** Re-apply `packaging/70-keel.rules`, run `sudo udevadm control --reload-rules && sudo udevadm trigger --subsystem-match=hidraw --subsystem-match=usb --subsystem-match=input --subsystem-match=misc && sudo modprobe uinput`, and restart `keel.service`.
+- **Permission denied on `hidraw`, `usb`, or `uinput`:** Re-apply `packaging/70-keel.rules`, run `sudo udevadm control --reload-rules && sudo udevadm trigger --subsystem-match=hidraw --subsystem-match=usb --subsystem-match=misc && sudo modprobe uinput`, and restart `keel.service`.
+- **Specific keys stop working while RGB is active:** Check if those keys were remapped in Corsair Web Hub; Bragi `mode 2` suppresses onboard Web Hub remaps from standard USB HID. Reset Corsair Web Hub to defaults and remap at the OS level instead.
 - **Keyboard reverts to onboard lighting briefly:** If Corsair Web Hub is open in a browser, `keel` politely yields for 60 s and re-acquires automatically afterward.
 - **Rebuilding from a local checkout:**
   ```bash

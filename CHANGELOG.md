@@ -8,13 +8,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 - `keel rgb brightness <up|down|+N|-N|0..100> [STEP]` CLI and IPC command for stepping or setting keyboard and LampArray brightness from keybindings and scripts.
-- Generalized `[rgb.host_key_remaps]` key resolution supporting full QWERTY, digits, punctuation, nav keys, and `F1`–`F24`, with full `0x04..=0x65` + modifier double-emission guards.
+- LLM/agent install and Omarchy desktop setup guides (`llms.txt`, `CLAUDE.md`, expanded `AGENTS.md`, and `.agents/skills/keel/SKILL.md`).
 - GitHub social preview card (`assets/social-preview.html` / `assets/social-preview.png`), offline Stream Deck preview gallery (`assets/decks/`), and `CODE_OF_CONDUCT.md`.
 
 ### Changed
-- Unified `evdev` passthrough (`EVIOCGRAB` onto `Keel Virtual Keyboard`) with non-blocking `GrabPhase` lifecycle and `MI_02` pulse/release correlation across NKRO (`Report ID 0x01`) and 6KRO (`Report ID 0x08`) so repeated chords (`Cmd+Tab+Tab`, `Cmd+=+=`, `Alt+Left/Right`) share one unified `xkb_state`.
-- Replaced implicit hardware/daemon state machines with explicit typed enums (`BragiState`, `HostControlState`, `LampArrayState`, `ReleaseCorrelation`, `KeyBridgeState`, `GrabPhase`, `KeyOwnership`, `RgbRenderState`, `DeckDirty`, `DeckScreen`, `KeepAliveState`) and RAII `ClaimedInterfaceGuard`.
+- Replaced implicit hardware/daemon state machines with explicit typed enums (`BragiState`, `HostControlState`, `LampArrayState`, `KeyOwnership`, `RgbRenderState`, `DeckDirty`, `DeckScreen`, `KeepAliveState`) and RAII `ClaimedInterfaceGuard`.
 - Hardened HID/usbdevfs drivers, `uinput` key cleanup, and IPC error handling.
+
+### Removed
+- Removed the Corsair Bragi `MI_02` key bridge, `[rgb.host_key_remaps]`, and `evdev` keyboard grabbing in favor of keeping Corsair Web Hub key assignments at factory defaults and using native OS-level remaps (per-device XKB `kb_options` in Hyprland `input.lua` on Omarchy, Modifier Keys on macOS).
 
 ## [0.1.0] - 2026-12-05
 

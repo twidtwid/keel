@@ -35,17 +35,9 @@ All protocol code in `keel` is clean-room MIT Rust derived from public USB HID s
 - **Galleon 100 SD frame (440 bytes → 4 reports: 119 + 123 + 123 + 75):** `[0x12, 0x00]` header followed by 146 interleaved `(R, G, B)` triplets. Keys `0x04..=0x52` match USB HID Usage IDs; modifiers occupy `0x68..=0x75`; top lightbar occupies `0x76..145`.
 - **Idle session expiry (`status 0x06`):** Firmware expires an idle Bragi session after ~60 s while keeping the last static frame lit. Both `write_frame()` and `release()` transparently open a fresh session when `0x06` is returned.
 - **Web Hub coexistence:** Any unsolicited IN reply on the vendor `hidraw` fd indicates another host (e.g., Corsair Web Hub over Chrome WebHID). `keel` drops local host state and backs off for 60 s without writing teardown packets over the other host's session.
+- **Onboard Web Hub key remaps:** While Bragi is in `mode 2` (`HOST_CONTROLLED`), Corsair firmware suppresses keys that have onboard Web Hub remaps from standard USB HID (`MI_00`). Keeping Web Hub key assignments at factory defaults and configuring key swaps at the OS level (per-device XKB `kb_options` on Omarchy, Modifier Keys on macOS) avoids input suppression without requiring any keyboard interception daemon.
 
-## 2. Corsair Bragi `MI_02` Key Bridge
-
-- **Discovery:** Vendor event endpoint `06 42 ff 09 02` (`0xFF42/0x02`) paired with the same USB parent's standard keyboard endpoint `05 01 09 06` (`0x01/0x06`, `MI_00`).
-- **Why it exists:** While Bragi is in `mode 2` (`HOST_CONTROLLED`), Corsair firmware suppresses keys that have onboard Web Hub remaps (e.g., macOS Command/Option swap) from standard USB HID `MI_00` and reports them exclusively as raw physical key bitmaps on `MI_02`.
-- **`MI_02` report (64 bytes):** `[0..3] = 00 00 00`, `[3] = 0x02`, `[4..64]` = 60-byte key field where key `idx` is bit `idx & 7` of `report[4 + (idx >> 3)]`.
-  - Modifier indices (`report[17]`): `0x69` LCtrl, `0x6a` LShift, `0x6b` LAlt (`0x08`), `0x6c` LMeta (`0x10`), `0x6d` RCtrl, `0x6e` RShift, `0x6f` RAlt, `0x70` RMeta.
-  - **Pulse-vs-bitmap quirk (Galleon 100 SD fw `2.3.88`):** `MI_02` is **not** a cumulative held-key bitmap on Galleon `2.3.88` — each key press emits a single-bit pulse for only the newly pressed key, and each key release emits an all-zeroes payload (`00 00 00 02 00 ...`). `keel-bragi` correlates `MI_02` all-zeroes releases against standard HID releases on `MI_00` (both NKRO `Report ID 0x01` and 6KRO/BIOS array `Report ID 0x08`, plus Consumer Control `0x02`) with a 4 ms USB-ordering grace window so held suppressed modifiers stay active across repeated chords (`Cmd+Tab+Tab`, `Cmd+=+=`, `Cmd+Shift+Tab`, `Alt+Left`) while still releasing immediately on lift (and also supporting cumulative-bitmap Bragi firmware).
-- **Double-emission guard & unified `xkb_state`:** `keel` observes both modifier bits and standard key usages (`0x04..=0x65`) on `MI_00` (`Report ID 0x01` and `0x08`) and only emits a configured remap to `/dev/uinput` when `MI_00` did not already report that key active. Because Wayland/Hyprland tracks `xkb_state` per keyboard device, `keel` also grabs the Bragi keyboard's `evdev` node (`EVIOCGRAB`, waiting briefly for any held key to release first) while `mode 2` + `host_key_remaps` are active and forwards normal keystrokes to the same `Keel Virtual Keyboard` `uinput` device so held bridged modifiers share one unified `xkb_state`.
-
-## 3. USB HID LampArray (Usage Page `0x59`)
+## 2. USB HID LampArray (Usage Page `0x59`)
 
 - **Tested hardware:** Corsair Galleon 100 SD Dial Rings (`1b1c:2b18`, USB interface `3`, 2 lamps, `min_update_interval_us = 20_000`)
 - **Transport:** Direct Linux `usbdevfs` ioctls (`USBDEVFS_CLAIMINTERFACE`, `USBDEVFS_CONTROL`, `USBDEVFS_RELEASEINTERFACE`) on `/dev/bus/usb/BBB/DDD`, because Linux `usbhid` ignores feature-report-only LampArray interfaces.
@@ -55,7 +47,7 @@ All protocol code in `keel` is clean-room MIT Rust derived from public USB HID s
   - **Control (2 B):** `[rid, autonomous]` (`0` = volatile host control, `1` = autonomous hardware)
   - **MultiUpdate (51 B, ≤ 8 lamps/report):** `[rid, count (1..=8), flags (0x01 on final report), 8×u16le LampId, 8×[R, G, B, 0xff]]`
 
-## 4. Stream Deck Gen1 Mini & Gen2
+## 3. Stream Deck Gen1 Mini & Gen2
 
 - **Discovery:** `/sys/class/hidraw/*` matching known VID:PID (`1b1c:2b18`, `0fd9:0084`, `0fd9:0063`, `0fd9:0090`, `0fd9:00b3`) with `HID_PHYS` ending in `/input0`.
 

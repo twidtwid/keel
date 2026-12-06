@@ -9,14 +9,15 @@ This file is the canonical instruction guide for AI coding agents (Antigravity, 
 1. **Never run `keel daemon` as `root`.** `keel` runs strictly as an unprivileged systemd user service (`keel.service`) using `TAG+="uaccess"` udev rules.
 2. **Never overwrite an existing `~/.config/keel/config.toml`** without asking the user first.
 3. **Never write to keyboard flash or onboard profiles.** `keel` RGB is strictly volatile and automatically restores onboard lighting on exit or when Corsair Web Hub opens the device (60 s polite yield).
-4. **Ask before changing desktop keybindings or hardware key remaps.** Confirm whether the user uses onboard Corsair Web Hub remaps (e.g. macOS Command/Option swap) or wants Hyprland bindings before editing `~/.config/keel/config.toml` or `~/.config/hypr/bindings.lua`.
-5. **Use Omarchy-native tools.** Do not introduce `playerctl`, legacy `workspace 1` Hyprland dispatches, or `PKGBUILD` files in this repo. Validate `~/.config/hypr/bindings.lua` with `hyprctl reload && hyprctl configerrors` after any edit.
+4. **Ask before changing desktop keybindings or XKB keyboard options.** Confirm whether the user wants macOS-style Command/Option swaps or Hyprland bindings before editing `~/.config/hypr/input.lua` or `~/.config/hypr/bindings.lua`.
+5. **Warn about Corsair Web Hub onboard key remaps.** Corsair Bragi host RGB (`mode 2`) suppresses keys that have onboard Web Hub remaps from standard USB HID. Advise the user to reset Corsair Web Hub key assignments to factory defaults and configure OS-level remaps instead (per-device XKB `hl.device(...)` in `~/.config/hypr/input.lua` on Omarchy, and *System Settings → Keyboard → Modifier Keys* on macOS).
+6. **Use Omarchy-native tools.** Do not introduce `playerctl`, legacy `workspace 1` Hyprland dispatches, or `PKGBUILD` files in this repo. Validate `~/.config/hypr/*.lua` with `hyprctl reload && hyprctl configerrors` after any edit.
 
 ## Supported hardware
 
 | Device | VID:PID | Capabilities |
 | --- | --- | --- |
-| Corsair Galleon 100 SD (Keyboard) | `1b1c:2b0c` | Bragi v1.5 146-LED volatile RGB, 2D spatial keymap, `MI_02` key bridge |
+| Corsair Galleon 100 SD (Keyboard) | `1b1c:2b0c` | Bragi v1.5 146-LED volatile RGB, 2D spatial keymap |
 | Corsair Galleon 100 SD (Stream Deck & Dials) | `1b1c:2b18` | 3×4×160 px keys, 720×384 OLED, 2 dials, 2 HID LampArray dial rings |
 | Elgato Stream Deck+ | `0fd9:0084` | 4×2×120 px keys, 800×100 touch strip, 4 dials |
 | Elgato Stream Deck Mini (v1 / v2 / v3) | `0fd9:0063`, `0090`, `00b3` | 3×2×80 px keys |
@@ -45,13 +46,13 @@ install -Dm755 target/release/keel ~/.local/bin/keel
 
 ### 3. Install udev rules, `uinput`, and systemd user service
 
-Explain to the user why `sudo` is needed (udev `uaccess` rules for `/dev/hidraw*`, `/dev/bus/usb/*`, `/dev/input/event*`, and `/dev/uinput`) before running:
+Explain to the user why `sudo` is needed (udev `uaccess` rules for `/dev/hidraw*`, `/dev/bus/usb/*`, and `/dev/uinput`) before running:
 
 ```bash
 sudo install -Dm644 packaging/70-keel.rules /etc/udev/rules.d/70-keel.rules
 sudo install -Dm644 packaging/keel-uinput.conf /etc/modules-load.d/keel-uinput.conf
 sudo udevadm control --reload-rules
-sudo udevadm trigger --subsystem-match=hidraw --subsystem-match=usb --subsystem-match=input --subsystem-match=misc
+sudo udevadm trigger --subsystem-match=hidraw --subsystem-match=usb --subsystem-match=misc
 sudo modprobe uinput
 
 install -Dm644 packaging/keel.service ~/.config/systemd/user/keel.service
@@ -81,13 +82,17 @@ Run a quick visual smoke test if RGB hardware is connected:
 
 After `keel.service` is running cleanly, briefly ask the user if they want any of these configured:
 
-1. **Onboard Corsair Web Hub key remaps (e.g. macOS Command/Option swap):**
-   While Bragi host RGB (`mode 2`) is active, Corsair firmware suppresses onboard-remapped keys from standard HID `MI_00` and reports them only on vendor `MI_02`. Add `[rgb.host_key_remaps]` to `~/.config/keel/config.toml` (auto hot-reloads; never touches onboard flash):
-   ```toml
-   [rgb.host_key_remaps]
-   left-alt = "left-meta"
-   left-meta = "left-alt"
-   ```
+1. **Mac keycaps / key remaps (avoid Corsair Web Hub remaps):**
+   Corsair Bragi host lighting (`mode 2`) suppresses any key with an onboard Corsair Web Hub remap from standard USB HID. If the user has remapped keys (such as Command/Option or function keys) in Corsair Web Hub, advise them to **reset key assignments to factory defaults in Corsair Web Hub** and apply remaps cleanly at the OS level instead:
+   - **Omarchy (Hyprland):** Scope an XKB swap to only the Corsair keyboard in `~/.config/hypr/input.lua` (find the exact name via `hyprctl devices`), leaving built-in/Apple keyboards untouched:
+     ```lua
+     hl.device({
+       name = "corsair-corsair-galleon-100-sd-mechanical-gaming-keyboard",
+       kb_options = "omarchy:shift_caps_compose,altwin:swap_lalt_lwin",
+     })
+     ```
+     Validate with `hyprctl reload && hyprctl configerrors`.
+   - **macOS:** Use *System Settings → Keyboard → Keyboard Shortcuts → Modifier Keys* (macOS stores per-keyboard swaps by USB ID).
 2. **RGB mode, style, and brightness:**
    `keel rgb set theme --style palette|gradient|duotone|accent`, `keel rgb set '#rrggbb'`, `keel rgb set onboard`, or `keel rgb brightness <up|down|+N|-N|0..100>`.
 3. **Stream Deck pages, dials, and icons:**
@@ -121,7 +126,8 @@ keel reload
 
 ## Troubleshooting
 
-- **Permission denied on `/dev/hidraw*`, `/dev/bus/usb/*`, `/dev/input/event*`, or `/dev/uinput`:** Re-run `sudo udevadm trigger --subsystem-match=hidraw --subsystem-match=usb --subsystem-match=input --subsystem-match=misc` and `sudo modprobe uinput`, or unplug/replug the USB device. Verify `uaccess` ACLs with `getfacl /dev/uinput`.
+- **Permission denied on `/dev/hidraw*`, `/dev/bus/usb/*`, or `/dev/uinput`:** Re-run `sudo udevadm trigger --subsystem-match=hidraw --subsystem-match=usb --subsystem-match=misc` and `sudo modprobe uinput`, or unplug/replug the USB device. Verify `uaccess` ACLs with `getfacl /dev/uinput`.
+- **Specific keys stop working while RGB is active (e.g. Alt/Win or F-keys):** Those keys likely have an onboard remap saved in Corsair Web Hub (Corsair Bragi `mode 2` firmware suppresses onboard-remapped keys from standard USB HID). Reset key assignments to factory defaults in Corsair Web Hub and configure any desired swap at the OS level (`~/.config/hypr/input.lua` on Omarchy, Modifier Keys on macOS).
 - **Keyboard stays on onboard lighting after opening Corsair Web Hub:** Expected — `keel` detects Web Hub traffic and politely yields for 60 seconds without clobbering Web Hub, then re-acquires automatically.
 - **Changes to `rgb.dial_rings` or `decks.<slug>.enabled` didn't apply:** Hardware discovery runs on startup; run `systemctl --user restart keel.service`. All other config fields hot-reload automatically.
 - **Hyprland keybinding runs nothing:** Ensure the command uses `~/.local/bin/keel` (for source installs) and verify with `hyprctl configerrors`.
@@ -139,6 +145,6 @@ keel reload
 - [docs/CONFIGURATION.md](docs/CONFIGURATION.md): Full `config.toml` schema, custom pages/dials, and all 11 action types
 - [docs/OMARCHY.md](docs/OMARCHY.md): Omarchy live theme sync, Lua workspaces, `omarchy-shell` media/volume OSD, and packaging conventions
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): Event loop, explicit state machines, layered RGB compositor, and safety invariants
-- [docs/PROTOCOLS.md](docs/PROTOCOLS.md): Corsair Bragi v1.5, `MI_02` key bridge, HID LampArray `0x59`, and Stream Deck Gen1/Gen2 wire specs
+- [docs/PROTOCOLS.md](docs/PROTOCOLS.md): Corsair Bragi v1.5, HID LampArray `0x59`, and Stream Deck Gen1/Gen2 wire specs
 - [.agents/skills/keel/SKILL.md](.agents/skills/keel/SKILL.md): End-user Omarchy desktop skill (install, control, configure, troubleshoot)
 - [.agents/skills/keel-hardware-dev/SKILL.md](.agents/skills/keel-hardware-dev/SKILL.md): Hardware driver development runbook (adding new keyboards, LampArray devices, or Stream Decks)

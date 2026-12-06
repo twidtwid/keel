@@ -24,13 +24,10 @@ brightness = 85
 # Also drive HID LampArray dial rings (e.g. Corsair Galleon 100 SD MI_03)
 dial_rings = true
 
-# Optional: bridge Corsair Bragi MI_02 vendor key events to uinput while holding
-# host lighting mode (mode 2). Restores onboard Web Hub remaps (like macOS Command/Option
-# swap) that Corsair firmware suppresses from standard USB HID in mode 2, without touching
-# your onboard profile. Keys not suppressed from standard HID are never double-emitted.
-# [rgb.host_key_remaps]
-# left-alt = "left-meta"
-# left-meta = "left-alt"
+# Tip: Keep Corsair Web Hub key assignments at factory defaults—Corsair Bragi host
+# lighting (mode 2) suppresses onboard Web Hub key remaps from standard USB HID.
+# Configure OS-level swaps instead (e.g. `hl.device({ ..., kb_options = "altwin:swap_lalt_lwin" })`
+# in ~/.config/hypr/input.lua on Omarchy, or Modifier Keys in macOS System Settings).
 
 [omarchy]
 # Override path to Omarchy's active colors.toml (optional; auto-detected by default)

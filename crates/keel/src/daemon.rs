@@ -1,6 +1,6 @@
 use crate::actions::{
-    EvdevPassthrough, KeySource, VirtualKeypad, adjust_volume, read_system_volume, reap_children,
-    spawn_hyprctl, spawn_media, spawn_shell, toggle_mute,
+    KeySource, VirtualKeypad, adjust_volume, read_system_volume, reap_children, spawn_hyprctl,
+    spawn_media, spawn_shell, toggle_mute,
 };
 use crate::compositor::RgbCompositor;
 use crate::ipc::{
@@ -9,7 +9,6 @@ use crate::ipc::{
 use crate::watcher::FileWatcher;
 use anyhow::{Context, Result};
 use chrono::{Local, Timelike};
-use keel_bragi::{BragiKeySource, parse_bragi_physical_key};
 use keel_core::{
     ActionConfig, Config, DeckConfig, DeckDevice, DeckEvent, OmarchyTheme, Rgb, RgbDevice, RgbKind,
     RgbMode,
@@ -22,10 +21,10 @@ use keel_streamdeck::HidrawDeckDevice;
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use nix::sys::signal::{SigSet, Signal};
 use nix::sys::signalfd::{SfdFlags, SignalFd};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::fd::{AsFd, BorrowedFd, RawFd};
+use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -464,268 +463,12 @@ impl ManagedDeck {
     }
 }
 
-/// Explicit Bragi `MI_02` key-bridge lifecycle.
-///
-/// Guarantees:
-/// - `MI_02` / `MI_00` are only polled while `Active` (keyboard in host mode AND remaps non-empty).
-/// - Entering `Active` drains/resets stale onboard state so ghost keys cannot leak across mode switches.
-/// - Exiting `Active` releases only `KeySource::BragiRemap` and `KeySource::Evdev`, never touching Stream Deck keys.
-enum KeyBridgeState {
-    Unavailable,
-    Dormant {
-        source: BragiKeySource,
-    },
-    Active {
-        source: BragiKeySource,
-        forwarded: HashMap<u8, String>,
-    },
-}
-
-struct HostKeyBridge {
-    state: KeyBridgeState,
-    evdev: Option<EvdevPassthrough>,
-    remaps: HashMap<u8, String>,
-}
-
-impl HostKeyBridge {
-    fn new(
-        bragi_keys: Option<BragiKeySource>,
-        evdev: Option<EvdevPassthrough>,
-        remaps: HashMap<u8, String>,
-        keypad: &mut VirtualKeypad,
-    ) -> Self {
-        let state = match bragi_keys {
-            Some(source) => KeyBridgeState::Dormant { source },
-            None => KeyBridgeState::Unavailable,
-        };
-        if !remaps.is_empty() && !matches!(state, KeyBridgeState::Unavailable) {
-            let extra = evdev.as_ref().and_then(EvdevPassthrough::supported_keys);
-            if let Err(err) = keypad.warm_with_keys(extra) {
-                eprintln!(
-                    "keel: warning: could not initialize virtual keyboard for host key remaps: {err}"
-                );
-            } else if let Some(ev) = &evdev {
-                eprintln!(
-                    "keel: bragi host key bridge active ({} remap(s), unified evdev passthrough on {})",
-                    remaps.len(),
-                    ev.name()
-                );
-            } else {
-                eprintln!(
-                    "keel: bragi host key bridge active ({} remap(s); install input udev rule for unified modifier sync)",
-                    remaps.len()
-                );
-            }
-        }
-        Self {
-            state,
-            evdev,
-            remaps,
-        }
-    }
-
-    fn update_remaps(
-        &mut self,
-        new_remaps: HashMap<u8, String>,
-        keyboard_live: bool,
-        keypad: &mut VirtualKeypad,
-        now: Instant,
-    ) {
-        if new_remaps == self.remaps {
-            return;
-        }
-        // Release any active bridged keys before swapping remap targets.
-        if let KeyBridgeState::Active { forwarded, source } = &mut self.state {
-            forwarded.clear();
-            keypad.release_source(KeySource::BragiRemap);
-            source.reset();
-        }
-        self.remaps = new_remaps;
-        if !self.remaps.is_empty() && !matches!(self.state, KeyBridgeState::Unavailable) {
-            let extra = self
-                .evdev
-                .as_ref()
-                .and_then(EvdevPassthrough::supported_keys);
-            let _ = keypad.warm_with_keys(extra);
-        }
-        self.reconcile(keyboard_live, keypad, now);
-    }
-
-    /// Single authoritative transition point for the Bragi `MI_02` bridge and non-blocking `evdev` grab.
-    fn reconcile(&mut self, keyboard_live: bool, keypad: &mut VirtualKeypad, now: Instant) {
-        let want_active = keyboard_live && !self.remaps.is_empty();
-
-        match std::mem::replace(&mut self.state, KeyBridgeState::Unavailable) {
-            KeyBridgeState::Unavailable => {}
-            KeyBridgeState::Dormant { mut source } => {
-                if want_active {
-                    source.reset();
-                    self.state = KeyBridgeState::Active {
-                        source,
-                        forwarded: HashMap::new(),
-                    };
-                } else {
-                    self.state = KeyBridgeState::Dormant { source };
-                }
-            }
-            KeyBridgeState::Active {
-                mut source,
-                mut forwarded,
-            } => {
-                if want_active {
-                    self.state = KeyBridgeState::Active { source, forwarded };
-                } else {
-                    forwarded.clear();
-                    keypad.release_source(KeySource::BragiRemap);
-                    source.reset();
-                    self.state = KeyBridgeState::Dormant { source };
-                }
-            }
-        }
-
-        let want_grab = matches!(self.state, KeyBridgeState::Active { .. });
-        if let Some(ev) = self.evdev.as_mut() {
-            match ev.reconcile_grab(want_grab, now) {
-                Ok(true) => keypad.release_source(KeySource::Evdev),
-                Ok(false) => {}
-                Err(err) => eprintln!("keel: evdev grab({want_grab}) failed (backing off): {err}"),
-            }
-        }
-    }
-
-    fn active_bragi_fds(&self) -> (Option<RawFd>, Option<RawFd>) {
-        match &self.state {
-            KeyBridgeState::Active { source, .. } => (Some(source.fd()), source.kbd_fd()),
-            KeyBridgeState::Unavailable | KeyBridgeState::Dormant { .. } => (None, None),
-        }
-    }
-
-    fn evdev_poll_fd(&self) -> Option<RawFd> {
-        self.evdev
-            .as_ref()
-            .filter(|ev| ev.needs_poll())
-            .map(EvdevPassthrough::fd)
-    }
-
-    fn next_deadline(&self) -> Option<Instant> {
-        let bragi_dl = match &self.state {
-            KeyBridgeState::Active { source, .. } => source.next_deadline(),
-            KeyBridgeState::Unavailable | KeyBridgeState::Dormant { .. } => None,
-        };
-        let evdev_dl = self
-            .evdev
-            .as_ref()
-            .and_then(EvdevPassthrough::next_deadline);
-        match (bragi_dl, evdev_dl) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        }
-    }
-
-    fn poll_std_hid(&mut self, now: Instant) {
-        if let KeyBridgeState::Active { source, .. } = &mut self.state {
-            source.poll_std_hid(now);
-        }
-    }
-
-    fn flush_pending_releases(&mut self, keypad: &mut VirtualKeypad, now: Instant) {
-        let events = match &mut self.state {
-            KeyBridgeState::Active { source, .. } => source.flush_pending_releases(now),
-            KeyBridgeState::Unavailable | KeyBridgeState::Dormant { .. } => return,
-        };
-        if !events.is_empty() {
-            self.apply_bragi_events(&events, keypad);
-        }
-    }
-
-    fn handle_bragi_ready(&mut self, keypad: &mut VirtualKeypad, now: Instant) {
-        let remaps = &self.remaps;
-        let result = match &mut self.state {
-            KeyBridgeState::Active { source, .. } => {
-                source.read_remapped_events(|idx| remaps.contains_key(&idx), now)
-            }
-            KeyBridgeState::Unavailable | KeyBridgeState::Dormant { .. } => return,
-        };
-        match result {
-            Ok(events) => self.apply_bragi_events(&events, keypad),
-            Err(err) => {
-                eprintln!("keel: bragi key bridge error ({err}); detaching");
-                self.detach_bragi(keypad, now);
-            }
-        }
-    }
-
-    fn detach_bragi(&mut self, keypad: &mut VirtualKeypad, now: Instant) {
-        keypad.release_source(KeySource::BragiRemap);
-        self.state = KeyBridgeState::Unavailable;
-        self.reconcile(false, keypad, now);
-    }
-
-    fn handle_evdev_ready(&mut self, keypad: &mut VirtualKeypad, now: Instant) {
-        let Some(ev) = self.evdev.as_mut() else {
-            return;
-        };
-        if !ev.is_grabbed() {
-            // In AwaitingKeysUp: physical key event arrived -> advance non-blocking grab.
-            let want_grab = matches!(self.state, KeyBridgeState::Active { .. });
-            if let Err(err) = ev.reconcile_grab(want_grab, now) {
-                eprintln!("keel: evdev grab({want_grab}) failed (backing off): {err}");
-            }
-            return;
-        }
-        let events = match ev.read_key_events() {
-            Ok(evs) => evs,
-            Err(err) => {
-                eprintln!("keel: evdev passthrough error ({err}); detaching");
-                self.detach_evdev(keypad);
-                return;
-            }
-        };
-        for (code, pressed) in events {
-            let _ = keypad.emit_key_code(KeySource::Evdev, code, pressed);
-        }
-    }
-
-    fn detach_evdev(&mut self, keypad: &mut VirtualKeypad) {
-        keypad.release_source(KeySource::Evdev);
-        self.evdev = None;
-    }
-
-    fn shutdown(&mut self, keypad: &mut VirtualKeypad) {
-        self.reconcile(false, keypad, Instant::now());
-    }
-
-    fn apply_bragi_events(
-        &mut self,
-        events: &[keel_bragi::BragiKeyEvent],
-        keypad: &mut VirtualKeypad,
-    ) {
-        let KeyBridgeState::Active { forwarded, .. } = &mut self.state else {
-            return;
-        };
-        for ev in events {
-            if ev.pressed {
-                if let Some(target) = self.remaps.get(&ev.index).cloned()
-                    && keypad.set_key(KeySource::BragiRemap, &target, true).is_ok()
-                {
-                    forwarded.insert(ev.index, target);
-                }
-            } else if let Some(target) = forwarded.remove(&ev.index) {
-                let _ = keypad.set_key(KeySource::BragiRemap, &target, false);
-            }
-        }
-    }
-}
-
 pub struct Daemon {
     config_path: PathBuf,
     theme_path: PathBuf,
     config: Config,
     compositor: RgbCompositor,
     rgb_devices: Vec<Box<dyn RgbDevice>>,
-    key_bridge: HostKeyBridge,
     decks: Vec<ManagedDeck>,
     fonts: Option<FontSet>,
     keypad: VirtualKeypad,
@@ -825,19 +568,6 @@ impl Daemon {
 
         let compositor = RgbCompositor::new(&config.rgb, theme);
         let volume = read_system_volume();
-        let host_remaps = compile_host_remaps(&config.rgb.host_key_remaps);
-        let bragi_keys = if !rgb_devices.is_empty() {
-            BragiKeySource::discover_first()
-        } else {
-            None
-        };
-        let evdev_passthrough = rgb_devices
-            .iter()
-            .find(|d| d.spec().kind == RgbKind::Keyboard)
-            .and_then(|kb| EvdevPassthrough::discover_keyboard(kb.spec().vid, kb.spec().pid));
-        let mut keypad = VirtualKeypad::new();
-        let key_bridge =
-            HostKeyBridge::new(bragi_keys, evdev_passthrough, host_remaps, &mut keypad);
 
         let mut daemon = Self {
             config_path: config_path.clone(),
@@ -845,10 +575,9 @@ impl Daemon {
             config,
             compositor,
             rgb_devices,
-            key_bridge,
             decks,
             fonts,
-            keypad,
+            keypad: VirtualKeypad::new(),
             volume,
         };
 
@@ -894,10 +623,6 @@ impl Daemon {
     ) -> Result<()> {
         loop {
             let now = Instant::now();
-
-            // Flush any deferred Bragi MI_02 suppressed-key releases whose USB grace window elapsed.
-            self.key_bridge
-                .flush_pending_releases(&mut self.keypad, now);
 
             // Check per-deck minute ticks for screens that display a clock (skips touchstrips).
             let cur_tick = current_clock_tick();
@@ -959,10 +684,6 @@ impl Daemon {
                 self.compositor.finish_flush(now, FRAME_INTERVAL, any_ready);
             }
 
-            // Reconcile Bragi MI_02 key bridge + non-blocking evdev grab (handles AwaitingKeysUp/Backoff).
-            self.key_bridge
-                .reconcile(self.keyboard_in_host_mode(), &mut self.keypad, now);
-
             // Compute exact sleep duration (zero busy polling!)
             let now = Instant::now();
             let timeout = self.compute_next_timeout(now);
@@ -979,30 +700,9 @@ impl Daemon {
                 .enumerate()
                 .map(|(idx, d)| (idx, d.device.fd()))
                 .collect();
-            let (bragi_key_fd, bragi_kbd_fd) = self.key_bridge.active_bragi_fds();
-            let evdev_fd = self.key_bridge.evdev_poll_fd();
 
-            let (
-                sig_ready,
-                ipc_ready,
-                watch_ready,
-                ready_decks,
-                dead_decks,
-                ready_rgb,
-                dead_rgb,
-                bragi_kbd_ready,
-                bragi_keys_ready,
-                bragi_keys_dead,
-                evdev_ready,
-                evdev_dead,
-            ) = {
-                let mut pollfds = Vec::with_capacity(
-                    3 + deck_fds.len()
-                        + rgb_monitors.len()
-                        + usize::from(bragi_key_fd.is_some())
-                        + usize::from(bragi_kbd_fd.is_some())
-                        + usize::from(evdev_fd.is_some()),
-                );
+            let (sig_ready, ipc_ready, watch_ready, ready_decks, dead_decks, ready_rgb, dead_rgb) = {
+                let mut pollfds = Vec::with_capacity(3 + deck_fds.len() + rgb_monitors.len());
                 pollfds.push(PollFd::new(sigfd.as_fd(), PollFlags::POLLIN));
                 pollfds.push(PollFd::new(listener.as_fd(), PollFlags::POLLIN));
                 pollfds.push(PollFd::new(watcher.as_fd(), PollFlags::POLLIN));
@@ -1017,27 +717,6 @@ impl Daemon {
                     let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
                     pollfds.push(PollFd::new(borrowed, PollFlags::POLLIN));
                 }
-                let bragi_kbd_slot = bragi_kbd_fd.map(|fd| {
-                    let idx = pollfds.len();
-                    // SAFETY: owned by `self.key_bridge` which outlives `pollfds`.
-                    let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
-                    pollfds.push(PollFd::new(borrowed, PollFlags::POLLIN));
-                    idx
-                });
-                let bragi_slot = bragi_key_fd.map(|fd| {
-                    let idx = pollfds.len();
-                    // SAFETY: owned by `self.key_bridge` which outlives `pollfds`.
-                    let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
-                    pollfds.push(PollFd::new(borrowed, PollFlags::POLLIN));
-                    idx
-                });
-                let evdev_slot = evdev_fd.map(|fd| {
-                    let idx = pollfds.len();
-                    // SAFETY: owned by `self.key_bridge` which outlives `pollfds`.
-                    let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
-                    pollfds.push(PollFd::new(borrowed, PollFlags::POLLIN));
-                    idx
-                });
 
                 match poll(&mut pollfds, timeout) {
                     Ok(_) => {}
@@ -1073,15 +752,6 @@ impl Daemon {
                     }
                 }
 
-                let bragi_kbd_ready =
-                    bragi_kbd_slot.is_some_and(|slot| is_readable(&pollfds[slot]));
-                let bragi_keys_dead = bragi_slot
-                    .is_some_and(|slot| is_hung_up(&pollfds[slot]) && !is_readable(&pollfds[slot]));
-                let bragi_keys_ready = bragi_slot.is_some_and(|slot| is_readable(&pollfds[slot]));
-                let evdev_dead = evdev_slot
-                    .is_some_and(|slot| is_hung_up(&pollfds[slot]) && !is_readable(&pollfds[slot]));
-                let evdev_ready = evdev_slot.is_some_and(|slot| is_readable(&pollfds[slot]));
-
                 (
                     sig_ready,
                     ipc_ready,
@@ -1090,11 +760,6 @@ impl Daemon {
                     dead_decks,
                     ready_rgb,
                     dead_rgb,
-                    bragi_kbd_ready,
-                    bragi_keys_ready,
-                    bragi_keys_dead,
-                    evdev_ready,
-                    evdev_dead,
                 )
             };
 
@@ -1180,29 +845,6 @@ impl Daemon {
                 }
             }
             self.detach_rgb_devices(rgb_to_remove);
-
-            // 6. Bragi MI_02 vendor key bridge FIRST so bridged modifiers (`Cmd`/`Alt`) always
-            // land on the unified uinput keyboard before any simultaneous evdev keystroke.
-            let key_now = Instant::now();
-            if bragi_kbd_ready {
-                self.key_bridge.poll_std_hid(key_now);
-            }
-            if bragi_keys_dead {
-                eprintln!("keel: bragi key bridge disconnected; detaching");
-                self.key_bridge.detach_bragi(&mut self.keypad, key_now);
-            } else if bragi_keys_ready {
-                self.key_bridge
-                    .handle_bragi_ready(&mut self.keypad, key_now);
-            }
-
-            // 7. Unified evdev keyboard passthrough (also advances non-blocking AwaitingKeysUp).
-            if evdev_dead {
-                eprintln!("keel: evdev keyboard passthrough disconnected; detaching");
-                self.key_bridge.detach_evdev(&mut self.keypad);
-            } else if evdev_ready {
-                self.key_bridge
-                    .handle_evdev_ready(&mut self.keypad, key_now);
-            }
         }
     }
 
@@ -1432,9 +1074,6 @@ impl Daemon {
                 consider(exp.saturating_duration_since(now));
             }
         }
-        if let Some(deadline) = self.key_bridge.next_deadline() {
-            consider(deadline.saturating_duration_since(now));
-        }
 
         // Only wake on minute boundaries if a connected deck actually renders a clock.
         if self.decks.iter().any(ManagedDeck::has_clock_screen) {
@@ -1454,7 +1093,6 @@ impl Daemon {
     }
 
     fn reload_all(&mut self, watcher: &mut FileWatcher) -> Result<()> {
-        let now = Instant::now();
         let cfg = Config::load_or_default(&self.config_path)?;
         self.theme_path = cfg.theme_file();
         watcher.set_targets(&[self.theme_path.clone(), self.config_path.clone()]);
@@ -1463,10 +1101,6 @@ impl Daemon {
             let new_cfg = cfg.deck_config_for(deck.device.spec().slug);
             deck.apply_config(new_cfg, &mut self.keypad);
         }
-        let new_remaps = compile_host_remaps(&cfg.rgb.host_key_remaps);
-        let keyboard_live = self.keyboard_in_host_mode();
-        self.key_bridge
-            .update_remaps(new_remaps, keyboard_live, &mut self.keypad, now);
         self.config = cfg;
 
         if let Ok(theme) = OmarchyTheme::load(&self.theme_path)
@@ -1514,12 +1148,6 @@ impl Daemon {
             }
         }
         self.detach_rgb_devices(disconnected);
-    }
-
-    fn keyboard_in_host_mode(&self) -> bool {
-        self.rgb_devices
-            .iter()
-            .any(|d| d.spec().kind == RgbKind::Keyboard && d.is_acquired())
     }
 
     fn handle_client(&mut self, mut stream: UnixStream, watcher: &mut FileWatcher) {
@@ -1746,7 +1374,6 @@ impl Daemon {
     }
 
     fn shutdown(&mut self) {
-        self.key_bridge.shutdown(&mut self.keypad);
         self.keypad.release_all();
         for dev in &mut self.rgb_devices {
             if let Err(err) = dev.release() {
@@ -1760,23 +1387,6 @@ impl Daemon {
             }
         }
     }
-}
-
-fn compile_host_remaps(raw: &BTreeMap<String, String>) -> HashMap<u8, String> {
-    let mut out = HashMap::new();
-    for (src_name, dst_name) in raw {
-        match parse_bragi_physical_key(src_name) {
-            Some(idx) => {
-                out.insert(idx, dst_name.clone());
-            }
-            None => {
-                eprintln!(
-                    "keel: ignoring unknown Bragi physical key '{src_name}' in host_key_remaps"
-                );
-            }
-        }
-    }
-    out
 }
 
 fn current_clock_tick() -> i64 {

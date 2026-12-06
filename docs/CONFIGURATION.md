@@ -13,19 +13,18 @@ brightness = 85       # 0..=100
 dial_rings = true     # drive HID LampArray dial rings (takes effect on daemon start)
 ```
 
-### `[rgb.host_key_remaps]`
+### Key remaps & Corsair Web Hub
 
-Bridges physical keys suppressed by Corsair firmware during Bragi host mode (`mode 2`) from `MI_02` to `/dev/uinput`, preserving onboard Web Hub remaps (such as macOS Command/Option swap) without modifying keyboard flash:
+Keep key assignments at **factory defaults** in Corsair Web Hub. While Corsair Bragi host lighting (`mode 2`) is active, Corsair firmware suppresses keys that have onboard Web Hub remaps from standard USB HID. Rather than grabbing or intercepting keyboard input in `keel`, configure swaps cleanly at the OS level:
 
-```toml
-[rgb.host_key_remaps]
-left-alt = "left-meta"
-left-meta = "left-alt"
-```
-
-- **Source keys (left side):** Any key resolved by `keel-bragi`'s keymap (`left-ctrl`, `left-shift`, `left-alt`, `left-meta`, right variants, `a`–`z`, `0`–`9`, `f1`–`f15`, `caps`, nav/punctuation keys, `led:N`, or raw `0x..` / numeric Bragi bitmap indices).
-- **Target keys (right side):** Any virtual key supported by `parse_key_code()` (`left-meta`, `left-alt`, `left-ctrl`, `left-shift`, right variants, `a`–`z`, `0`–`9`, punctuation, `caps-lock`, `esc`, `enter`, `space`, `backspace`, `tab`, `insert`/`delete`/`home`/`end`/`page-up`/`page-down`, `up`/`down`/`left`/`right`, `print`/`scroll-lock`/`pause`/`menu`, `kp0`–`kp9`/`kpdot`/`kpenter`/`kpplus`/`kpminus`/`kpasterisk`/`kpslash`, and `f1`–`f24`).
-- Both modifier keys (`0x69..=0x70`) and standard USB HID key usages (`0x04..=0x65`) that still arrive on standard USB HID `MI_00` (NKRO `Report ID 0x01` or 6KRO `Report ID 0x08`) are never double-emitted.
+- **Omarchy (Hyprland):** Add a per-device XKB rule in `~/.config/hypr/input.lua` (find the exact device name with `hyprctl devices`), leaving built-in and Apple keyboards untouched:
+  ```lua
+  hl.device({
+    name = "corsair-corsair-galleon-100-sd-mechanical-gaming-keyboard",
+    kb_options = "omarchy:shift_caps_compose,altwin:swap_lalt_lwin",
+  })
+  ```
+- **macOS:** Configure *System Settings → Keyboard → Keyboard Shortcuts → Modifier Keys* (remembered per keyboard by USB ID).
 
 ## `[omarchy]`
 
@@ -84,5 +83,5 @@ press = { type = "rgb", command = "pulse", color = "green" }
 
 ## Hot-reload vs restart
 
-- **Hot-reloaded immediately:** `rgb.mode`, `rgb.style`, `rgb.color`, `rgb.brightness`, `rgb.host_key_remaps`, `omarchy.theme_file`, `decks.<slug>.brightness`, `decks.<slug>.pages`, `decks.<slug>.dials`, and live Omarchy theme changes.
+- **Hot-reloaded immediately:** `rgb.mode`, `rgb.style`, `rgb.color`, `rgb.brightness`, `omarchy.theme_file`, `decks.<slug>.brightness`, `decks.<slug>.pages`, `decks.<slug>.dials`, and live Omarchy theme changes.
 - **Requires `systemctl --user restart keel.service`:** `rgb.dial_rings` and `decks.<slug>.enabled` (hardware discovery runs at startup).

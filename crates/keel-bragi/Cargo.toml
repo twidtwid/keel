@@ -5,11 +5,10 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
-description = "Clean-room Corsair Bragi v1.5 volatile RGB and MI_02 key-bridge driver for keel"
+description = "Clean-room Corsair Bragi v1.5 volatile RGB driver and 2D keymap for keel"
 
 [dependencies]
 anyhow.workspace = true
 getrandom.workspace = true
 keel-core.workspace = true
-libc.workspace = true
 nix.workspace = true

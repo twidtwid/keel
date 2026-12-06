@@ -1,24 +1,16 @@
 use anyhow::{Context, Result};
 use evdev::uinput::VirtualDevice;
-use evdev::{AttributeSet, AttributeSetRef, Device, EventType, InputEvent, KeyCode};
+use evdev::{AttributeSet, EventType, InputEvent, KeyCode};
 use nix::sys::signal::SigSet;
 use std::collections::{BTreeMap, BTreeSet};
-use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
 
-const GRAB_WAIT_TIMEOUT: Duration = Duration::from_millis(300);
-const GRAB_RETRY_BACKOFF: Duration = Duration::from_secs(5);
-
-/// Identifies which subsystem owns a held virtual key on `VirtualKeypad`, preventing
-/// one subsystem's teardown (e.g. evdev ungrab or Stream Deck page switch) from
-/// prematurely releasing keys still held by another subsystem.
+/// Identifies which Stream Deck owns a held virtual key on `VirtualKeypad`, preventing
+/// one deck's teardown or page switch from releasing a key still held by another deck.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum KeySource {
-    Evdev,
-    BragiRemap,
     Deck(u64),
 }
 
@@ -82,11 +74,8 @@ impl KeyOwnership {
     }
 }
 
-/// Virtual `uinput` keyboard / keypad / modifier bridge.
-///
-/// Registers the full standard keyboard keycode range so grabbed Galleon evdev passthrough
-/// keys, Bragi `MI_02` bridged modifiers, and Stream Deck virtual keys share a single
-/// Wayland/Hyprland keyboard device with unified `xkb_state` and isolated per-source ownership.
+/// Virtual `uinput` keyboard / keypad for Stream Deck `type = "key"` actions,
+/// with isolated per-deck held-key ownership.
 pub struct VirtualKeypad {
     dev: Option<VirtualDevice>,
     ownership: KeyOwnership,
@@ -107,16 +96,7 @@ impl VirtualKeypad {
         }
     }
 
-    /// Pre-create the virtual uinput device, unioning any extra keycodes from a physical keyboard.
-    pub fn warm_with_keys(&mut self, extra: Option<&AttributeSetRef<KeyCode>>) -> Result<()> {
-        let _ = self.ensure_open(extra)?;
-        Ok(())
-    }
-
-    fn ensure_open(
-        &mut self,
-        extra: Option<&AttributeSetRef<KeyCode>>,
-    ) -> Result<&mut VirtualDevice> {
+    fn ensure_open(&mut self) -> Result<&mut VirtualDevice> {
         if self.dev.is_none() {
             let mut keys = AttributeSet::<KeyCode>::new();
             // Full standard Linux keyboard range (KEY_ESC..=KEY_MICMUTE) + keypad/modifiers.
@@ -125,11 +105,6 @@ impl VirtualKeypad {
             }
             for code in SUPPORTED_KEYS {
                 keys.insert(*code);
-            }
-            if let Some(extra_keys) = extra {
-                for code in extra_keys.iter() {
-                    keys.insert(code);
-                }
             }
             let dev = VirtualDevice::builder()?
                 .name("Keel Virtual Keyboard")
@@ -141,20 +116,16 @@ impl VirtualKeypad {
         Ok(self.dev.as_mut().expect("initialized above"))
     }
 
-    pub fn emit_key_code(&mut self, source: KeySource, code: KeyCode, pressed: bool) -> Result<()> {
-        if let Some(edge) = self.ownership.set(source, code, pressed) {
-            let dev = self.ensure_open(None)?;
-            let ev = InputEvent::new(EventType::KEY.0, code.0, i32::from(edge));
-            dev.emit(&[ev])?;
-        }
-        Ok(())
-    }
-
     pub fn set_key(&mut self, source: KeySource, name: &str, pressed: bool) -> Result<()> {
         let Some(code) = parse_key_code(name) else {
             anyhow::bail!("unsupported virtual key '{name}'");
         };
-        self.emit_key_code(source, code, pressed)
+        if let Some(edge) = self.ownership.set(source, code, pressed) {
+            let dev = self.ensure_open()?;
+            let ev = InputEvent::new(EventType::KEY.0, code.0, i32::from(edge));
+            dev.emit(&[ev])?;
+        }
+        Ok(())
     }
 
     /// Emit a momentary press + release for a named key (e.g. dial rotation or touchstrip tap)
@@ -164,7 +135,7 @@ impl VirtualKeypad {
             anyhow::bail!("unsupported virtual key '{name}'");
         };
         if !self.ownership.is_held_anywhere(code) {
-            let dev = self.ensure_open(None)?;
+            let dev = self.ensure_open()?;
             dev.emit(&[InputEvent::new(EventType::KEY.0, code.0, 1)])?;
             dev.emit(&[InputEvent::new(EventType::KEY.0, code.0, 0)])?;
         }
@@ -191,187 +162,6 @@ impl VirtualKeypad {
                 .map(|c| InputEvent::new(EventType::KEY.0, c.0, 0))
                 .collect();
             let _ = dev.emit(&evs);
-        }
-    }
-}
-
-/// Non-blocking `EVIOCGRAB` lifecycle state for `EvdevPassthrough`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum GrabPhase {
-    Ungrabbed,
-    AwaitingKeysUp { deadline: Instant },
-    Grabbed,
-    Backoff { retry_at: Instant },
-}
-
-/// Exclusive `EVIOCGRAB` passthrough for a Bragi keyboard's standard `evdev` interface.
-///
-/// Active only while Bragi host mode (`mode 2`) and `[rgb.host_key_remaps]` are both enabled,
-/// merging physical keystrokes and bridged `MI_02` modifiers into one `uinput` keyboard so
-/// Hyprland keeps a single unified `xkb_state` (fixing repeated `Cmd+Tab`, `Cmd+=`, `Alt+Left`).
-pub struct EvdevPassthrough {
-    name: String,
-    dev: Device,
-    phase: GrabPhase,
-}
-
-impl EvdevPassthrough {
-    pub fn discover_keyboard(vid: u16, pid: u16) -> Option<Self> {
-        for (_path, dev) in evdev::enumerate() {
-            let id = dev.input_id();
-            if id.vendor() != vid || id.product() != pid {
-                continue;
-            }
-            let has_typing_keys = dev
-                .supported_keys()
-                .is_some_and(|k| k.contains(KeyCode::KEY_A) && k.contains(KeyCode::KEY_TAB));
-            if !has_typing_keys {
-                continue;
-            }
-            if let Err(err) = dev.set_nonblocking(true) {
-                eprintln!("keel: warning: could not set nonblocking on evdev keyboard: {err}");
-                return None;
-            }
-            let name = dev.name().unwrap_or("Bragi Keyboard").to_string();
-            return Some(Self {
-                name,
-                dev,
-                phase: GrabPhase::Ungrabbed,
-            });
-        }
-        None
-    }
-
-    #[must_use]
-    pub fn name(&self) -> &str {
-        &self.name
-    }
-
-    #[must_use]
-    pub fn fd(&self) -> RawFd {
-        self.dev.as_raw_fd()
-    }
-
-    #[must_use]
-    pub fn is_grabbed(&self) -> bool {
-        self.phase == GrabPhase::Grabbed
-    }
-
-    /// True while the daemon should include `fd()` in `poll()` (either forwarding grabbed events
-    /// or waiting non-blockingly for currently held physical keys to lift before grabbing).
-    #[must_use]
-    pub fn needs_poll(&self) -> bool {
-        matches!(
-            self.phase,
-            GrabPhase::Grabbed | GrabPhase::AwaitingKeysUp { .. }
-        )
-    }
-
-    #[must_use]
-    pub const fn next_deadline(&self) -> Option<Instant> {
-        match self.phase {
-            GrabPhase::AwaitingKeysUp { deadline } => Some(deadline),
-            GrabPhase::Backoff { retry_at } => Some(retry_at),
-            GrabPhase::Ungrabbed | GrabPhase::Grabbed => None,
-        }
-    }
-
-    #[must_use]
-    pub fn supported_keys(&self) -> Option<&AttributeSetRef<KeyCode>> {
-        self.dev.supported_keys()
-    }
-
-    fn any_physical_key_held(&self) -> bool {
-        self.dev
-            .get_key_state()
-            .map(|s| s.iter().next().is_some())
-            .unwrap_or(false)
-    }
-
-    fn try_grab(&mut self, now: Instant) -> Result<()> {
-        match self.dev.grab() {
-            Ok(()) => {
-                self.phase = GrabPhase::Grabbed;
-                // Drain any stale buffered events from before the grab.
-                let _ = self.read_key_events();
-                Ok(())
-            }
-            Err(err) => {
-                self.phase = GrabPhase::Backoff {
-                    retry_at: now + GRAB_RETRY_BACKOFF,
-                };
-                Err(err).with_context(|| format!("EVIOCGRAB failed on {}", self.name))
-            }
-        }
-    }
-
-    /// Advance the non-blocking grab state machine toward `want`.
-    /// Returns `Ok(true)` when transitioning out of `Grabbed` so the caller releases
-    /// `KeySource::Evdev` on `VirtualKeypad`.
-    pub fn reconcile_grab(&mut self, want: bool, now: Instant) -> Result<bool> {
-        if !want {
-            let was_grabbed = self.phase == GrabPhase::Grabbed;
-            if was_grabbed {
-                let _ = self.dev.ungrab();
-            }
-            self.phase = GrabPhase::Ungrabbed;
-            return Ok(was_grabbed);
-        }
-
-        match self.phase {
-            GrabPhase::Grabbed => Ok(false),
-            GrabPhase::Backoff { retry_at } if now < retry_at => Ok(false),
-            GrabPhase::Ungrabbed | GrabPhase::Backoff { .. } => {
-                if self.any_physical_key_held() {
-                    // Wait non-blockingly in the main poll loop for held keys (e.g. Enter) to lift.
-                    let _ = self.read_key_events();
-                    self.phase = GrabPhase::AwaitingKeysUp {
-                        deadline: now + GRAB_WAIT_TIMEOUT,
-                    };
-                    Ok(false)
-                } else {
-                    self.try_grab(now)?;
-                    Ok(false)
-                }
-            }
-            GrabPhase::AwaitingKeysUp { deadline } => {
-                // Discard events already delivered to the compositor before grab.
-                let _ = self.read_key_events();
-                if !self.any_physical_key_held() || now >= deadline {
-                    self.try_grab(now)?;
-                }
-                Ok(false)
-            }
-        }
-    }
-
-    /// Read pending `EV_KEY` press (`1`) and release (`0`) events non-blockingly.
-    /// Autorepeat (`2`) is skipped because Wayland compositors generate software repeat.
-    pub fn read_key_events(&mut self) -> Result<Vec<(KeyCode, bool)>> {
-        let mut out = Vec::new();
-        loop {
-            match self.dev.fetch_events() {
-                Ok(iter) => {
-                    for ev in iter {
-                        if ev.event_type() == EventType::KEY && (ev.value() == 0 || ev.value() == 1)
-                        {
-                            out.push((KeyCode::new(ev.code()), ev.value() == 1));
-                        }
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e).context("evdev keyboard read failed"),
-            }
-        }
-        Ok(out)
-    }
-}
-
-impl Drop for EvdevPassthrough {
-    fn drop(&mut self) {
-        if self.phase == GrabPhase::Grabbed {
-            let _ = self.dev.ungrab();
         }
     }
 }
@@ -838,28 +628,30 @@ mod tests {
     #[test]
     fn key_ownership_isolates_sources_and_prevents_cross_source_clobber() {
         let mut own = KeyOwnership::new();
-        // Deck holds KP7 while Bragi holds LEFTMETA and Evdev also presses KP7
+        // Deck(1) holds KP7 while Deck(2) holds LEFTMETA and also presses KP7
         assert_eq!(
             own.set(KeySource::Deck(1), KeyCode::KEY_KP7, true),
             Some(true)
         );
         assert_eq!(
-            own.set(KeySource::BragiRemap, KeyCode::KEY_LEFTMETA, true),
+            own.set(KeySource::Deck(2), KeyCode::KEY_LEFTMETA, true),
             Some(true)
         );
-        assert_eq!(own.set(KeySource::Evdev, KeyCode::KEY_KP7, true), None);
+        assert_eq!(own.set(KeySource::Deck(2), KeyCode::KEY_KP7, true), None);
 
-        // Releasing Evdev must NOT release KP7 (still held by Deck(1)) or LEFTMETA (BragiRemap)
-        assert!(own.release_source(KeySource::Evdev).is_empty());
+        // Releasing Deck(2) releases LEFTMETA but must NOT release KP7 (still held by Deck(1))
+        assert_eq!(
+            own.release_source(KeySource::Deck(2)),
+            vec![KeyCode::KEY_LEFTMETA]
+        );
         assert!(own.is_held_anywhere(KeyCode::KEY_KP7));
-        assert!(own.is_held_anywhere(KeyCode::KEY_LEFTMETA));
+        assert!(!own.is_held_anywhere(KeyCode::KEY_LEFTMETA));
 
-        // Releasing Deck(1) releases ONLY KP7, leaving Bragi LEFTMETA untouched
+        // Releasing Deck(1) now releases KP7
         assert_eq!(
             own.release_source(KeySource::Deck(1)),
             vec![KeyCode::KEY_KP7]
         );
         assert!(!own.is_held_anywhere(KeyCode::KEY_KP7));
-        assert!(own.is_held_anywhere(KeyCode::KEY_LEFTMETA));
     }
 }

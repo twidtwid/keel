@@ -23,15 +23,14 @@ Single stripped binary (~2.5 MB), zero C/Qt/libusb runtime dependencies, ~0% idl
   - Physical-sink volume/mute + OSD via `omarchy-audio-output-volume`
   - Default launchers (`omarchy-launch-browser`, `omarchy-launch-terminal`, `omarchy-launch-files`, `omarchy-launch-tui`, `omarchy-capture-screenshot`, `omarchy-menu toggle theme`)
 - **Pure-Rust Stream Deck rendering:** Anti-aliased vector graphics (`tiny-skia`, `fontdue`, `resvg`) with JPEG (Gen2) and rotated 24-bit BMP (Mini Gen1) encoders, plus offline PNG preview (`keel preview`).
-- **Bragi host-mode key bridge:** Preserves onboard Corsair Web Hub key remaps (such as macOS Command/Option swaps on keyboards shared between Omarchy and macOS) that Corsair firmware suppresses from standard USB HID during host lighting, bridging them cleanly from vendor `MI_02` to `uinput` without ever modifying onboard flash.
-- **Safe by construction:** Strictly volatile RGB live frames—no flash-write or onboard-profile-save opcodes exist in the codebase. Restores hardware lighting automatically on exit, `SIGINT`/`SIGTERM`, or if Corsair Web Hub opens the device (60s polite yield).
+- **Safe by construction:** Strictly volatile RGB live frames—no flash-write or onboard-profile-save opcodes exist in the codebase, and `keel` never grabs or intercepts keyboard input. Restores hardware lighting automatically on exit, `SIGINT`/`SIGTERM`, or if Corsair Web Hub opens the device (60s polite yield).
 - **Script & agent friendly:** Single binary CLI over `$XDG_RUNTIME_DIR/keel.sock` with `--json` output on every command.
 
 ## Supported hardware
 
 | Device | VID:PID | Capabilities |
 | --- | --- | --- |
-| **Corsair Galleon 100 SD** (Keyboard) | `1b1c:2b0c` | Bragi v1.5 146-LED volatile RGB, 2D spatial keymap, `MI_02` key bridge |
+| **Corsair Galleon 100 SD** (Keyboard) | `1b1c:2b0c` | Bragi v1.5 146-LED volatile RGB, 2D spatial keymap |
 | **Corsair Galleon 100 SD** (Stream Deck & Dials) | `1b1c:2b18` | 3×4×160 px keys, 720×384 display, 2 dials, 2 HID LampArray dial rings |
 | **Elgato Stream Deck+** | `0fd9:0084` | 4×2×120 px keys, 800×100 touch strip, 4 dials |
 | **Elgato Stream Deck Mini** (v1 / v2 / v3) | `0fd9:0063`, `0090`, `00b3` | 3×2×80 px keys |
@@ -84,7 +83,7 @@ install -Dm755 target/release/keel ~/.local/bin/keel
 sudo install -Dm644 packaging/70-keel.rules /etc/udev/rules.d/70-keel.rules
 sudo install -Dm644 packaging/keel-uinput.conf /etc/modules-load.d/keel-uinput.conf
 sudo udevadm control --reload-rules
-sudo udevadm trigger --subsystem-match=hidraw --subsystem-match=usb --subsystem-match=input --subsystem-match=misc
+sudo udevadm trigger --subsystem-match=hidraw --subsystem-match=usb --subsystem-match=misc
 sudo modprobe uinput
 
 install -Dm644 packaging/keel.service ~/.config/systemd/user/keel.service
@@ -105,12 +104,9 @@ mode = "theme"          # "theme" | "solid" | "onboard"
 style = "palette"       # "palette" | "gradient" | "duotone" | "accent"
 brightness = 85         # 0..100
 dial_rings = true
-
-# Optional: preserve Web Hub onboard remaps (e.g. Mac Command/Option swap) in host mode
-# [rgb.host_key_remaps]
-# left-alt = "left-meta"
-# left-meta = "left-alt"
 ```
+
+> **Tip (Corsair Web Hub & Mac keycaps):** Keep key assignments at **factory defaults** in Corsair Web Hub. While Bragi host RGB (`mode 2`) is active, Corsair firmware suppresses onboard Web Hub key remaps from standard USB HID. Configure key remaps at the OS level instead—on Omarchy via a per-device XKB rule in `~/.config/hypr/input.lua` (`hl.device({ name = "corsair-...", kb_options = "omarchy:shift_caps_compose,altwin:swap_lalt_lwin" })`), and on macOS via *System Settings → Keyboard → Keyboard Shortcuts → Modifier Keys*.
 
 Validate your config offline anytime:
 
@@ -152,7 +148,7 @@ o.rebind("PRINT", "Pulse keyboard green", "~/.local/bin/keel rgb pulse green")
 
 - [llms.txt](llms.txt) & [AGENTS.md](AGENTS.md) — AI agent install, setup, customization, and contributor guide (plus [.agents/skills/keel](.agents/skills/keel/SKILL.md) and [.agents/skills/keel-hardware-dev](.agents/skills/keel-hardware-dev/SKILL.md))
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Event loop, explicit state machines, compositor, LED calibration, and safety invariants
-- [docs/PROTOCOLS.md](docs/PROTOCOLS.md) — Corsair Bragi v1.5, `MI_02` key bridge, HID LampArray `0x59`, and Stream Deck Gen1/Gen2 wire formats
+- [docs/PROTOCOLS.md](docs/PROTOCOLS.md) — Corsair Bragi v1.5, HID LampArray `0x59`, and Stream Deck Gen1/Gen2 wire formats
 - [docs/CONFIGURATION.md](docs/CONFIGURATION.md) — Full `config.toml` schema, custom deck pages/dials, and action types
 - [docs/OMARCHY.md](docs/OMARCHY.md) — Omarchy Lua workspaces, shell media/volume OSD, `uwsm-app`, and packaging conventions
 
@@ -161,7 +157,7 @@ o.rebind("PRINT", "Pulse keyboard green", "~/.local/bin/keel rgb pulse green")
 | Crate | Responsibility |
 | --- | --- |
 | `keel-core` | Shared `Rgb` math + LED gamma calibration, `OmarchyTheme` parser, TOML `Config`, device traits |
-| `keel-bragi` | Clean-room Corsair Bragi v1.5 volatile HID protocol, 2D ANSI keymap & zones, `MI_02` key bridge |
+| `keel-bragi` | Clean-room Corsair Bragi v1.5 volatile HID protocol, 2D ANSI keymap & zones |
 | `keel-lamparray` | Pure-Rust HID Usage Page `0x59` descriptor parser + Linux `usbdevfs` transport |
 | `keel-streamdeck` | Hardware-agnostic `DeckSpec` catalog, Gen1/Gen2 framing, non-blocking `hidraw` driver |
 | `keel-render` | Pure-Rust `tiny-skia`/`fontdue`/`resvg` tile & screen renderer, JPEG/BMP/PNG encoders |
