@@ -613,6 +613,16 @@ impl BragiKeySource {
     }
 }
 
+fn prune_std_queue(releases: &mut VecDeque<Instant>, now: Instant) {
+    while let Some(&ts) = releases.front() {
+        if now.saturating_duration_since(ts) > STD_RELEASE_MATCH_WINDOW {
+            releases.pop_front();
+        } else {
+            break;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -985,15 +995,5 @@ mod tests {
                 .flush_pending_releases(t0 + Duration::from_millis(30))
                 .is_empty()
         );
-    }
-}
-
-fn prune_std_queue(releases: &mut VecDeque<Instant>, now: Instant) {
-    while let Some(&ts) = releases.front() {
-        if now.saturating_duration_since(ts) > STD_RELEASE_MATCH_WINDOW {
-            releases.pop_front();
-        } else {
-            break;
-        }
     }
 }
