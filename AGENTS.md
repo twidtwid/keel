@@ -1,8 +1,24 @@
 # AGENTS.md — keel
 
-Project invariants for coding agents working in this repository.
+Instructions for AI coding agents working with or installing `keel`.
 
-## Hard invariants
+## Installing, configuring, or operating `keel` on Omarchy
+
+If the user pointed you at this repository to install, configure, customize, or troubleshoot `keel` on their Omarchy desktop:
+
+1. Read [llms.txt](llms.txt) for the complete step-by-step Omarchy installation, verification, customization checklist, and troubleshooting playbook.
+2. Read [.agents/skills/keel/SKILL.md](.agents/skills/keel/SKILL.md) for day-to-day CLI control, config hot-reload, Stream Deck previews, and service diagnostics.
+3. Follow these user-setup guardrails:
+   - Never run `keel daemon` as `root`; always install and run `keel.service` as a user systemd unit with `packaging/70-keel.rules`.
+   - Never overwrite an existing `~/.config/keel/config.toml` without asking.
+   - Ask the user before configuring `[rgb.host_key_remaps]` (e.g. macOS Command/Option swaps) or editing `~/.config/hypr/bindings.lua`.
+   - Validate config changes with `keel check` and Hyprland binding changes with `hyprctl reload && hyprctl configerrors`.
+
+## Developing or modifying `keel`
+
+Project invariants for coding agents editing this codebase (see [.agents/skills/keel-hardware-dev/SKILL.md](.agents/skills/keel-hardware-dev/SKILL.md) when adding new hardware support):
+
+### Hard invariants
 
 1. **Clean-room MIT only:** Never copy code from GPL/LGPL projects (e.g. OpenRGB, GalleonCore). Derive protocol details from public USB HID specs or wire observations.
 2. **Strictly volatile RGB:** Never add flash-write, EEPROM, or persistent onboard-profile-save opcodes to `keel-bragi` or `keel-lamparray`. Keep `OperatingMode` limited to `Onboard` (`1`) and `HostControlled` (`2`), and always restore hardware lighting on `release()`, `Drop`, `SIGINT`/`SIGTERM`, and Corsair Web Hub yield.
@@ -15,7 +31,7 @@ Project invariants for coding agents working in this repository.
 5. **No `PKGBUILD` in this repository:** Per Omarchy conventions, Arch packaging lives in `omacom/omarchy-pkgs`. Keep `packaging/` limited to udev rules, `modules-load.d`, and systemd user unit.
 6. **Zero busy-polling:** All daemon I/O must multiplex through `nix::poll()` with exact deadlines and detach disconnected `hidraw` fds on `POLLHUP`/`POLLERR` or `ENODEV`.
 
-## Verification before committing
+### Verification before committing
 
 ```bash
 cargo fmt --all -- --check
@@ -24,4 +40,4 @@ cargo test --workspace --locked
 cargo build --release --locked
 ```
 
-Reference docs: `docs/ARCHITECTURE.md`, `docs/PROTOCOLS.md`, `docs/CONFIGURATION.md`, `docs/OMARCHY.md`.
+Reference docs: `llms.txt`, `docs/ARCHITECTURE.md`, `docs/PROTOCOLS.md`, `docs/CONFIGURATION.md`, `docs/OMARCHY.md`.

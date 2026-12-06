@@ -1,0 +1,84 @@
+---
+name: keel
+description: >-
+  Install, operate, customize, script, and troubleshoot the keel Corsair RGB,
+  HID LampArray, and Stream Deck daemon on an Omarchy desktop. Use when asked
+  to install keel, change keyboard RGB mode/style/brightness, trigger RGB pulses
+  or key highlights, customize Stream Deck pages/dials/notifications, configure
+  Bragi host-mode key remaps, bind Hyprland keys to keel, or diagnose
+  keel.service.
+---
+
+# Keel Desktop Control & Setup (Omarchy)
+
+`keel` is a single-binary Rust systemd user service (`keel.service`) managing Corsair Bragi RGB keyboards, USB HID LampArray dial rings, and Stream Deck–class devices on Omarchy Linux.
+
+For first-time installation from source, see [llms.txt](../../../llms.txt).
+
+## Guardrails
+
+- Never run `keel daemon` as `root`; always use the user unit (`systemctl --user ... keel.service`) with `packaging/70-keel.rules`.
+- Never overwrite an existing `~/.config/keel/config.toml` without confirming with the user.
+- Validate config edits with `keel check` (`deny_unknown_fields` catches typos immediately).
+- When adding Hyprland bindings in `~/.config/hypr/bindings.lua`, use `~/.local/bin/keel` (for manual source installs) or `keel` (for `/usr/bin` installs), and always validate with `hyprctl reload && hyprctl configerrors`.
+- Never modify keyboard onboard flash—all `keel` RGB frames are strictly volatile.
+
+## Common CLI commands
+
+```bash
+# Inspect live daemon state, active Omarchy theme, RGB devices, and connected decks
+keel status [--json]
+
+# Keyboard & dial ring RGB
+keel rgb set theme --style palette       # multi-zone Omarchy theme (default)
+keel rgb set theme --style gradient      # full-board magenta -> accent -> cyan
+keel rgb set theme --style duotone       # deep base alphas + accent frame
+keel rgb set theme --style accent        # solid calibrated theme accent
+keel rgb set '#7aa2f7' --brightness 85   # solid color
+keel rgb brightness up|down|+10|-10|80   # step (±10% default) or set brightness
+keel rgb set onboard                     # release back to keyboard hardware profile
+
+# Timed spatial pulses & key highlights (auto-restore base layer on expiry)
+keel rgb pulse green [--style ripple|sweep|heartbeat|breathe] [--origin KEY] [--cycles 2] [--duration 2.2]
+keel rgb key F13,Esc orange [--effect steady|pulse] [--duration 10]
+keel rgb clear
+
+# Stream Deck pages, screen notifications, and offline layout previews
+keel page <NAME|next|prev> [--device galleon-100-sd|stream-deck-plus|stream-deck-mini]
+keel screen notify "Title" "Body" [--duration 4] [--device SLUG]
+keel preview --device galleon-100-sd [--page Media] --out /tmp/preview.png
+
+# Validate & reload config
+keel check [--json]
+keel reload
+```
+
+## Configuration & hot-reload (`~/.config/keel/config.toml`)
+
+- Most changes hot-reload automatically via `inotify` on save (`rgb.mode`, `rgb.style`, `rgb.color`, `rgb.brightness`, `rgb.host_key_remaps`, `omarchy.theme_file`, and per-deck `brightness`, `pages`, `dials`).
+- Changes to `rgb.dial_rings` or `decks.<slug>.enabled` require `systemctl --user restart keel.service`.
+- Full schema (custom pages, dials, SVG icons, and all 11 action types): [docs/CONFIGURATION.md](../../../docs/CONFIGURATION.md).
+- **Preserving Corsair Web Hub onboard remaps (e.g. macOS Command/Option swap):** Add `[rgb.host_key_remaps]` to `~/.config/keel/config.toml` so suppressed keys are bridged cleanly from vendor `MI_02` to `uinput` alongside unified `evdev` passthrough without touching keyboard flash:
+  ```toml
+  [rgb.host_key_remaps]
+  left-alt = "left-meta"
+  left-meta = "left-alt"
+  ```
+- **Visual verification:** After customizing Stream Deck pages or dials, render an offline preview (`keel preview --device <slug> --out /tmp/preview.png`) to confirm labels and icons fit cleanly.
+
+## Diagnostics & troubleshooting
+
+```bash
+systemctl --user status keel.service --no-pager
+journalctl --user -u keel.service -n 30 --no-pager
+lsusb | grep -iE '1b1c|0fd9'
+```
+
+- **Permission denied on `hidraw`, `usb`, `input/event*`, or `uinput`:** Re-apply `packaging/70-keel.rules`, run `sudo udevadm control --reload-rules && sudo udevadm trigger --subsystem-match=hidraw --subsystem-match=usb --subsystem-match=input --subsystem-match=misc && sudo modprobe uinput`, and restart `keel.service`.
+- **Keyboard reverts to onboard lighting briefly:** If Corsair Web Hub is open in a browser, `keel` politely yields for 60 s and re-acquires automatically afterward.
+- **Rebuilding from a local checkout:**
+  ```bash
+  cargo test --workspace --locked && cargo build --release --locked
+  install -Dm755 target/release/keel ~/.local/bin/keel
+  systemctl --user restart keel.service
+  ```

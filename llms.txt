@@ -1,0 +1,144 @@
+# keel
+
+> Unified, event-driven Rust daemon and CLI for Corsair Bragi RGB keyboards, USB HID LampArray dials, and Stream Deck–class devices on Omarchy Linux (`x86_64` and `aarch64`). Single ~2.5 MB binary, zero C/Qt/libusb runtime dependencies, ~0% idle CPU, strictly volatile RGB.
+
+This file is the canonical instruction guide for AI coding agents (Antigravity, Claude Code, Codex, OpenCode, Pi, etc.) installing, configuring, operating, or troubleshooting `keel` on an Omarchy desktop.
+
+## Hard rules for agents
+
+1. **Never run `keel daemon` as `root`.** `keel` runs strictly as an unprivileged systemd user service (`keel.service`) using `TAG+="uaccess"` udev rules.
+2. **Never overwrite an existing `~/.config/keel/config.toml`** without asking the user first.
+3. **Never write to keyboard flash or onboard profiles.** `keel` RGB is strictly volatile and automatically restores onboard lighting on exit or when Corsair Web Hub opens the device (60 s polite yield).
+4. **Ask before changing desktop keybindings or hardware key remaps.** Confirm whether the user uses onboard Corsair Web Hub remaps (e.g. macOS Command/Option swap) or wants Hyprland bindings before editing `~/.config/keel/config.toml` or `~/.config/hypr/bindings.lua`.
+5. **Use Omarchy-native tools.** Do not introduce `playerctl`, legacy `workspace 1` Hyprland dispatches, or `PKGBUILD` files in this repo. Validate `~/.config/hypr/bindings.lua` with `hyprctl reload && hyprctl configerrors` after any edit.
+
+## Supported hardware
+
+| Device | VID:PID | Capabilities |
+| --- | --- | --- |
+| Corsair Galleon 100 SD (Keyboard) | `1b1c:2b0c` | Bragi v1.5 146-LED volatile RGB, 2D spatial keymap, `MI_02` key bridge |
+| Corsair Galleon 100 SD (Stream Deck & Dials) | `1b1c:2b18` | 3×4×160 px keys, 720×384 OLED, 2 dials, 2 HID LampArray dial rings |
+| Elgato Stream Deck+ | `0fd9:0084` | 4×2×120 px keys, 800×100 touch strip, 4 dials |
+| Elgato Stream Deck Mini (v1 / v2 / v3) | `0fd9:0063`, `0090`, `00b3` | 3×2×80 px keys |
+
+If the user has a different Corsair Bragi keyboard or Stream Deck model, follow `.agents/skills/keel-hardware-dev/SKILL.md` to add a `BragiProfile` or `DeckSpec` table entry.
+
+## Step-by-step installation on Omarchy
+
+### 1. Inspect connected hardware & prerequisites
+
+```bash
+lsusb | grep -iE '1b1c|0fd9|corsair|elgato'
+rustc --version   # requires Rust >= 1.88 (install/update via rustup or mise if needed)
+```
+
+Confirm which supported VID:PIDs are connected before installing. If no supported hardware is attached yet, you can still build and test offline previews (`keel preview`).
+
+### 2. Clone and build release binary
+
+```bash
+git clone https://github.com/twidtwid/keel.git
+cd keel
+cargo build --release --locked
+install -Dm755 target/release/keel ~/.local/bin/keel
+```
+
+### 3. Install udev rules, `uinput`, and systemd user service
+
+Explain to the user why `sudo` is needed (udev `uaccess` rules for `/dev/hidraw*`, `/dev/bus/usb/*`, `/dev/input/event*`, and `/dev/uinput`) before running:
+
+```bash
+sudo install -Dm644 packaging/70-keel.rules /etc/udev/rules.d/70-keel.rules
+sudo install -Dm644 packaging/keel-uinput.conf /etc/modules-load.d/keel-uinput.conf
+sudo udevadm control --reload-rules
+sudo udevadm trigger --subsystem-match=hidraw --subsystem-match=usb --subsystem-match=input --subsystem-match=misc
+sudo modprobe uinput
+
+install -Dm644 packaging/keel.service ~/.config/systemd/user/keel.service
+if [ ! -f ~/.config/keel/config.toml ]; then
+  install -Dm644 config.example.toml ~/.config/keel/config.toml
+fi
+systemctl --user daemon-reload
+systemctl --user enable --now keel.service
+```
+
+### 4. Verify installation
+
+```bash
+~/.local/bin/keel check --json
+~/.local/bin/keel status --json
+systemctl --user status keel.service --no-pager
+journalctl --user -u keel.service -n 25 --no-pager
+```
+
+Run a quick visual smoke test if RGB hardware is connected:
+
+```bash
+~/.local/bin/keel rgb pulse green --style ripple --cycles 1
+```
+
+## Post-install customization checklist (ask the user)
+
+After `keel.service` is running cleanly, briefly ask the user if they want any of these configured:
+
+1. **Onboard Corsair Web Hub key remaps (e.g. macOS Command/Option swap):**
+   While Bragi host RGB (`mode 2`) is active, Corsair firmware suppresses onboard-remapped keys from standard HID `MI_00` and reports them only on vendor `MI_02`. Add `[rgb.host_key_remaps]` to `~/.config/keel/config.toml` (auto hot-reloads; never touches onboard flash):
+   ```toml
+   [rgb.host_key_remaps]
+   left-alt = "left-meta"
+   left-meta = "left-alt"
+   ```
+2. **RGB mode, style, and brightness:**
+   `keel rgb set theme --style palette|gradient|duotone|accent`, `keel rgb set '#rrggbb'`, `keel rgb set onboard`, or `keel rgb brightness <up|down|+N|-N|0..100>`.
+3. **Stream Deck pages, dials, and icons:**
+   Edit `~/.config/keel/config.toml` (see `docs/CONFIGURATION.md`), validate with `keel check`, and verify layouts visually with `keel preview --device <slug> --out /tmp/preview.png` before or after hot-reload.
+4. **Hyprland keybindings (`~/.config/hypr/bindings.lua`):**
+   Use `~/.local/bin/keel` (full path, since Hyprland non-login shells may not include `~/.local/bin` in `PATH`) for manual source installs, or `keel` if installed in `/usr/bin`. Example:
+   ```lua
+   o.rebind("PRINT", "Pulse keyboard green", "~/.local/bin/keel rgb pulse green")
+   ```
+   Always validate after editing: `hyprctl reload && hyprctl configerrors`.
+5. **Install the reusable `keel` agent skill (optional):**
+   So future agent sessions know how to control and troubleshoot `keel`, offer to copy `.agents/skills/keel/` into the user's global skills directory (e.g. `~/.agents/skills/keel/`, `~/.claude/skills/keel/`, or `~/.gemini/config/skills/keel/`).
+
+## Common CLI commands
+
+```bash
+keel status [--json]
+keel check [--config PATH] [--json]
+keel rgb set theme [--style palette|gradient|duotone|accent] [--brightness 0..100]
+keel rgb set onboard
+keel rgb set '#7aa2f7'
+keel rgb brightness <up|down|+N|-N|0..100> [STEP] [--json]
+keel rgb pulse green [--style ripple|sweep|heartbeat|breathe] [--origin KEY] [--cycles 2] [--duration 2.2]
+keel rgb key F13,Esc orange [--effect steady|pulse] [--duration 10]
+keel rgb clear
+keel page <NAME|next|prev> [--device SLUG]
+keel screen notify "Build" "Tests passed" [--duration 4] [--device SLUG]
+keel preview --device galleon-100-sd [--page Media] [--config PATH] --out /tmp/preview.png
+keel reload
+```
+
+## Troubleshooting
+
+- **Permission denied on `/dev/hidraw*`, `/dev/bus/usb/*`, `/dev/input/event*`, or `/dev/uinput`:** Re-run `sudo udevadm trigger --subsystem-match=hidraw --subsystem-match=usb --subsystem-match=input --subsystem-match=misc` and `sudo modprobe uinput`, or unplug/replug the USB device. Verify `uaccess` ACLs with `getfacl /dev/uinput`.
+- **Keyboard stays on onboard lighting after opening Corsair Web Hub:** Expected — `keel` detects Web Hub traffic and politely yields for 60 seconds without clobbering Web Hub, then re-acquires automatically.
+- **Changes to `rgb.dial_rings` or `decks.<slug>.enabled` didn't apply:** Hardware discovery runs on startup; run `systemctl --user restart keel.service`. All other config fields hot-reload automatically.
+- **Hyprland keybinding runs nothing:** Ensure the command uses `~/.local/bin/keel` (for source installs) and verify with `hyprctl configerrors`.
+- **Rebuilding after local source changes:**
+  ```bash
+  cargo fmt --all -- --check && cargo test --workspace --locked && cargo build --release --locked
+  install -Dm755 target/release/keel ~/.local/bin/keel
+  systemctl --user restart keel.service
+  ```
+
+## Documentation & skills map
+
+- [README.md](README.md): Overview, features, hardware table, and installation
+- [AGENTS.md](AGENTS.md): Agent entrypoint for both desktop setup and codebase development
+- [docs/CONFIGURATION.md](docs/CONFIGURATION.md): Full `config.toml` schema, custom pages/dials, and all 11 action types
+- [docs/OMARCHY.md](docs/OMARCHY.md): Omarchy live theme sync, Lua workspaces, `omarchy-shell` media/volume OSD, and packaging conventions
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): Event loop, explicit state machines, layered RGB compositor, and safety invariants
+- [docs/PROTOCOLS.md](docs/PROTOCOLS.md): Corsair Bragi v1.5, `MI_02` key bridge, HID LampArray `0x59`, and Stream Deck Gen1/Gen2 wire specs
+- [.agents/skills/keel/SKILL.md](.agents/skills/keel/SKILL.md): End-user Omarchy desktop skill (install, control, configure, troubleshoot)
+- [.agents/skills/keel-hardware-dev/SKILL.md](.agents/skills/keel-hardware-dev/SKILL.md): Hardware driver development runbook (adding new keyboards, LampArray devices, or Stream Decks)

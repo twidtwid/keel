@@ -61,6 +61,14 @@ Generated directly by `keel preview` using Keel's built-in pure-Rust vector rend
 
 ## Installation (Omarchy)
 
+### Install with an AI agent (fastest)
+
+`keel` ships dedicated agent instructions ([llms.txt](llms.txt), [AGENTS.md](AGENTS.md), [CLAUDE.md](CLAUDE.md)) and an [Omarchy desktop skill](.agents/skills/keel/SKILL.md). Point Claude Code, Codex, Antigravity, OpenCode, or Pi at this repo:
+
+```text
+Install and configure https://github.com/twidtwid/keel on my Omarchy desktop. Follow llms.txt, verify my connected hardware, and ask me about RGB style, key remaps, and Stream Deck pages before customizing.
+```
+
 ### Build from source
 
 ```bash
@@ -142,7 +150,8 @@ o.rebind("PRINT", "Pulse keyboard green", "~/.local/bin/keel rgb pulse green")
 
 ## Documentation
 
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Event loop, compositor, LED calibration, and safety invariants
+- [llms.txt](llms.txt) & [AGENTS.md](AGENTS.md) — AI agent install, setup, customization, and contributor guide (plus [.agents/skills/keel](.agents/skills/keel/SKILL.md) and [.agents/skills/keel-hardware-dev](.agents/skills/keel-hardware-dev/SKILL.md))
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Event loop, explicit state machines, compositor, LED calibration, and safety invariants
 - [docs/PROTOCOLS.md](docs/PROTOCOLS.md) — Corsair Bragi v1.5, `MI_02` key bridge, HID LampArray `0x59`, and Stream Deck Gen1/Gen2 wire formats
 - [docs/CONFIGURATION.md](docs/CONFIGURATION.md) — Full `config.toml` schema, custom deck pages/dials, and action types
 - [docs/OMARCHY.md](docs/OMARCHY.md) — Omarchy Lua workspaces, shell media/volume OSD, `uwsm-app`, and packaging conventions
