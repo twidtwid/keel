@@ -1,10 +1,18 @@
 use crate::profile::PROFILES;
 use anyhow::{Context, Result};
+use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// Max time a `hidraw10` standard-HID release stays eligible to match a `hidraw12` all-zeroes release.
+const STD_RELEASE_MATCH_WINDOW: Duration = Duration::from_millis(20);
+/// Grace period when `hidraw12` all-zeroes arrives while standard keys are still held on `hidraw10`,
+/// absorbing the rare case where `MI_02` beats `MI_00` by ~0.5–2 ms on the USB bus.
+const PENDING_RELEASE_GRACE: Duration = Duration::from_millis(4);
 
 /// Usage Page 0xFF42, Usage 0x02: Corsair Bragi vendor key-event bitmap endpoint.
 const EVENT_DESC_PREFIX: &[u8] = &[0x06, 0x42, 0xff, 0x09, 0x02];
@@ -67,10 +75,24 @@ pub const fn standard_hid_modifier_bit(bragi_index: u8) -> Option<u8> {
     }
 }
 
-/// Pure stateful decoder for 64-byte Corsair Bragi MI_02 key-event bitmaps (`report[3] == 0x02`).
+/// Pure stateful decoder for 64-byte Corsair Bragi MI_02 key-event reports (`report[3] == 0x02`),
+/// correlated with standard HID NKRO reports from MI_00 (`hidraw10`).
+///
+/// Corsair Bragi v1.5 firmware (e.g. Galleon 100 SD fw 2.3.88) emits single-key pulse reports on
+/// `MI_02`: each physical key press sets only the newly pressed key's bit, and each physical key
+/// release sends an all-zeroes report (`00 00 00 02 00 ...`). Older/other Bragi firmware variants
+/// may emit a cumulative held-key bitmap instead. Correlating `MI_02` with `MI_00` standard-key
+/// releases handles both firmware styles accurately so held remapped modifiers (`Cmd`, `Alt`)
+/// remain active across repeated chorded keypresses (`Cmd+Tab+Tab`, `Cmd+=+=`, `Cmd+Shift+Tab`).
 #[derive(Debug)]
 pub struct BragiBitmapTracker {
-    prev: [u8; 60],
+    prev_bragi: [u8; 60],
+    prev_std: [u8; 17],
+    prev_consumer: [u8; 2],
+    suppressed_held: Vec<u8>,
+    recent_std_releases: VecDeque<Instant>,
+    pending_suppressed_releases: usize,
+    pending_release_deadline: Option<Instant>,
 }
 
 impl Default for BragiBitmapTracker {
@@ -82,21 +104,231 @@ impl Default for BragiBitmapTracker {
 impl BragiBitmapTracker {
     #[must_use]
     pub fn new() -> Self {
-        Self { prev: [0u8; 60] }
+        Self {
+            prev_bragi: [0u8; 60],
+            prev_std: [0u8; 17],
+            prev_consumer: [0u8; 2],
+            suppressed_held: Vec::new(),
+            recent_std_releases: VecDeque::new(),
+            pending_suppressed_releases: 0,
+            pending_release_deadline: None,
+        }
     }
 
     pub fn reset(&mut self) {
-        self.prev.fill(0);
+        self.prev_bragi.fill(0);
+        self.prev_std.fill(0);
+        self.prev_consumer.fill(0);
+        self.suppressed_held.clear();
+        self.recent_std_releases.clear();
+        self.pending_suppressed_releases = 0;
+        self.pending_release_deadline = None;
     }
 
-    /// Decode a single 64-byte Bragi MI_02 report (`00 00 00 02 <60-byte bitmap>`).
+    /// Feed a raw report read from the standard USB HID keyboard endpoint (`MI_00`, `hidraw10`).
+    /// Tracks active modifiers, total held standard keys, and standard key releases.
+    pub fn feed_std_hid_report(&mut self, report: &[u8], now: Instant) {
+        if report.len() >= 2 && report[0] == 0x01 {
+            // Report ID 0x01: 1-byte modifier mask + up to 16-byte NKRO key bitmap.
+            let slice = &report[1..report.len().min(18)];
+            let mut released = 0u32;
+            for (idx, &cur) in slice.iter().enumerate() {
+                let prev = self.prev_std[idx];
+                released += (prev & !cur).count_ones();
+                self.prev_std[idx] = cur;
+            }
+            for _ in 0..released {
+                self.record_std_release(now);
+            }
+        } else if report.len() >= 3 && report[0] == 0x02 {
+            // Report ID 0x02: 16-bit Consumer Control usage.
+            let cur = [report[1], report[2]];
+            if self.prev_consumer != [0, 0] && cur == [0, 0] {
+                self.record_std_release(now);
+            }
+            self.prev_consumer = cur;
+        }
+    }
+
+    fn record_std_release(&mut self, now: Instant) {
+        if self.pending_suppressed_releases > 0 {
+            // A slightly-early MI_02 all-zeroes report was actually this standard key releasing.
+            self.pending_suppressed_releases -= 1;
+            if self.pending_suppressed_releases == 0 {
+                self.pending_release_deadline = None;
+            }
+        } else {
+            self.recent_std_releases.push_back(now);
+        }
+    }
+
+    fn prune_std_releases(&mut self, now: Instant) {
+        while let Some(&ts) = self.recent_std_releases.front() {
+            if now.saturating_duration_since(ts) > STD_RELEASE_MATCH_WINDOW {
+                self.recent_std_releases.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Number of standard keys (including modifiers) currently held on `MI_00`.
+    #[must_use]
+    pub fn std_held_count(&self) -> u32 {
+        let kbd: u32 = self.prev_std.iter().map(|b| b.count_ones()).sum();
+        kbd + u32::from(self.prev_consumer != [0, 0])
+    }
+
+    /// Returns `true` if `MI_00` (`hidraw10`) already has this modifier active
+    /// (meaning Corsair firmware did NOT suppress it).
+    #[must_use]
+    pub fn std_hid_already_has(&self, bragi_index: u8) -> bool {
+        standard_hid_modifier_bit(bragi_index).is_some_and(|bit| (self.prev_std[0] & bit) != 0)
+    }
+
+    /// Next deadline at which a deferred suppressed-key release should flush, if any.
+    #[must_use]
+    pub const fn next_deadline(&self) -> Option<Instant> {
+        self.pending_release_deadline
+    }
+
+    /// Flush any deferred suppressed-key releases whose grace window has elapsed without a
+    /// matching standard-HID release on `MI_00`.
+    pub fn flush_pending_releases(&mut self, now: Instant) -> Vec<BragiKeyEvent> {
+        let Some(deadline) = self.pending_release_deadline else {
+            return Vec::new();
+        };
+        if now < deadline {
+            return Vec::new();
+        }
+        self.pending_release_deadline = None;
+        let count = std::mem::take(&mut self.pending_suppressed_releases);
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            if let Some(index) = self.suppressed_held.pop() {
+                out.push(BragiKeyEvent {
+                    index,
+                    pressed: false,
+                });
+            }
+        }
+        out
+    }
+
+    /// Decode a single 64-byte Bragi MI_02 report (`00 00 00 02 <60-byte payload>`) into
+    /// press/release transitions for suppressed remapped keys.
+    pub fn decode_remapped<F>(
+        &mut self,
+        report: &[u8],
+        is_remapped: F,
+        now: Instant,
+    ) -> Vec<BragiKeyEvent>
+    where
+        F: Fn(u8) -> bool,
+    {
+        let mut out = Vec::new();
+        if report.len() < 64 || report[3] != 0x02 {
+            return out;
+        }
+        let bitmap = &report[4..64];
+        let mut newly_set = Vec::new();
+        let mut cleared = Vec::new();
+        let mut any_set = false;
+
+        for (byte_idx, (&cur, prev)) in bitmap.iter().zip(self.prev_bragi.iter_mut()).enumerate() {
+            if cur != 0 {
+                any_set = true;
+            }
+            let added = cur & !*prev;
+            let removed = !cur & *prev;
+            if added != 0 || removed != 0 {
+                for bit in 0..8u8 {
+                    let mask = 1u8 << bit;
+                    let index = (byte_idx as u16) * 8 + u16::from(bit);
+                    let Ok(index) = u8::try_from(index) else {
+                        continue;
+                    };
+                    if (added & mask) != 0 {
+                        newly_set.push(index);
+                    } else if (removed & mask) != 0 {
+                        cleared.push(index);
+                    }
+                }
+            }
+            *prev = cur;
+        }
+
+        if !newly_set.is_empty() {
+            // Press report (single-key pulse on Galleon 2.3.88, or new key added to cumulative
+            // bitmap). Never release currently held suppressed modifiers on a press report.
+            for index in newly_set {
+                if is_remapped(index)
+                    && !self.std_hid_already_has(index)
+                    && !self.suppressed_held.contains(&index)
+                {
+                    self.suppressed_held.push(index);
+                    out.push(BragiKeyEvent {
+                        index,
+                        pressed: true,
+                    });
+                }
+            }
+            return out;
+        }
+
+        // Release report (zero newly-set bits).
+        if any_set {
+            // Cumulative-bitmap firmware where other keys remained set while specific bit(s) cleared.
+            for index in cleared {
+                if let Some(pos) = self.suppressed_held.iter().position(|&k| k == index) {
+                    self.suppressed_held.remove(pos);
+                    out.push(BragiKeyEvent {
+                        index,
+                        pressed: false,
+                    });
+                }
+            }
+            return out;
+        }
+
+        // All-zeroes release report (Galleon 2.3.88 sends this for EVERY physical key release,
+        // and cumulative-bitmap firmware sends it when the final held key lifts).
+        self.prune_std_releases(now);
+        if self.recent_std_releases.pop_front().is_some() {
+            // Matched a standard-HID key release on MI_00 -> suppressed modifier(s) stay down.
+            return out;
+        }
+
+        if !self.suppressed_held.is_empty() {
+            if self.std_held_count() == 0 {
+                // No standard keys are held on MI_00, so this release is unambiguously our
+                // suppressed remapped key lifting — emit immediately with zero latency.
+                if let Some(index) = self.suppressed_held.pop() {
+                    out.push(BragiKeyEvent {
+                        index,
+                        pressed: false,
+                    });
+                }
+            } else {
+                // A standard key is still marked held on MI_00; wait briefly in case MI_02
+                // arrived ~0.5–2 ms ahead of MI_00 on the USB bus.
+                self.pending_suppressed_releases += 1;
+                self.pending_release_deadline
+                    .get_or_insert(now + PENDING_RELEASE_GRACE);
+            }
+        }
+
+        out
+    }
+
+    /// Raw single-packet bit-diff decoder (kept for diagnostics and backwards compatibility).
     pub fn decode(&mut self, report: &[u8]) -> Vec<BragiKeyEvent> {
         let mut events = Vec::new();
         if report.len() < 64 || report[3] != 0x02 {
             return events;
         }
         let bitmap = &report[4..64];
-        for (byte_idx, (&cur, prev)) in bitmap.iter().zip(self.prev.iter_mut()).enumerate() {
+        for (byte_idx, (&cur, prev)) in bitmap.iter().zip(self.prev_bragi.iter_mut()).enumerate() {
             let diff = cur ^ *prev;
             if diff == 0 {
                 continue;
@@ -121,11 +353,10 @@ impl BragiBitmapTracker {
 
 /// Non-blocking Linux hidraw reader for Corsair Bragi MI_02 vendor key events (`0xFF42/0x02`),
 /// paired with a read-only observer on standard HID keyboard `MI_00` (`0x01/0x06`) so we
-/// only synthesize keys that firmware actually suppressed from standard USB HID in `mode 2`.
+/// accurately track suppressed remapped keys across multi-key chords in `mode 2`.
 pub struct BragiKeySource {
     event_file: File,
     kbd_observer: Option<File>,
-    last_std_modifiers: u8,
     tracker: BragiBitmapTracker,
 }
 
@@ -201,7 +432,6 @@ impl BragiKeySource {
         Ok(Self {
             event_file,
             kbd_observer,
-            last_std_modifiers: 0,
             tracker: BragiBitmapTracker::new(),
         })
     }
@@ -211,9 +441,19 @@ impl BragiKeySource {
         self.event_file.as_raw_fd()
     }
 
+    #[must_use]
+    pub fn kbd_fd(&self) -> Option<RawFd> {
+        self.kbd_observer.as_ref().map(AsRawFd::as_raw_fd)
+    }
+
+    #[must_use]
+    pub const fn next_deadline(&self) -> Option<Instant> {
+        self.tracker.next_deadline()
+    }
+
     pub fn reset(&mut self) {
-        self.tracker.reset();
         self.drain();
+        self.tracker.reset();
     }
 
     pub fn drain(&mut self) {
@@ -223,42 +463,53 @@ impl BragiKeySource {
                 break;
             }
         }
-        self.poll_std_modifiers();
+        if let Some(kbd) = &mut self.kbd_observer {
+            for _ in 0..128 {
+                if kbd.read(&mut buf).unwrap_or(0) == 0 {
+                    break;
+                }
+            }
+        }
     }
 
-    /// Refresh the latest standard HID modifier mask observed on `MI_00` (`hidraw10`).
-    pub fn poll_std_modifiers(&mut self) -> u8 {
+    /// Non-blockingly drain standard HID keyboard reports from `MI_00` (`hidraw10`).
+    pub fn poll_std_hid(&mut self, now: Instant) {
         if let Some(kbd) = &mut self.kbd_observer {
             let mut buf = [0u8; 64];
             for _ in 0..128 {
                 match kbd.read(&mut buf) {
-                    Ok(n) if n >= 2 && buf[0] == 0x01 => {
-                        self.last_std_modifiers = buf[1];
-                    }
                     Ok(0) => break,
-                    Ok(_) => {}
+                    Ok(n) => self.tracker.feed_std_hid_report(&buf[..n], now),
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(_) => break,
                 }
             }
         }
-        self.last_std_modifiers
     }
 
-    /// Returns `true` if the standard USB keyboard endpoint (`hidraw10`) already has
-    /// this modifier active (meaning Corsair firmware did NOT suppress it).
-    #[must_use]
-    pub fn std_hid_already_has(&self, bragi_index: u8) -> bool {
-        standard_hid_modifier_bit(bragi_index)
-            .is_some_and(|bit| (self.last_std_modifiers & bit) != 0)
+    /// Flush any deferred suppressed-key releases once their short USB race window expires.
+    pub fn flush_pending_releases(&mut self, now: Instant) -> Vec<BragiKeyEvent> {
+        self.poll_std_hid(now);
+        self.tracker.flush_pending_releases(now)
     }
 
-    pub fn read_events(&mut self) -> Result<Vec<BragiKeyEvent>> {
-        self.poll_std_modifiers();
+    /// Read pending `MI_02` packets and return press/release events for suppressed remapped keys.
+    pub fn read_remapped_events<F>(
+        &mut self,
+        is_remapped: F,
+        now: Instant,
+    ) -> Result<Vec<BragiKeyEvent>>
+    where
+        F: Fn(u8) -> bool,
+    {
+        self.poll_std_hid(now);
         let mut out = Vec::new();
         let mut buf = [0u8; 128];
         for _ in 0..64 {
             match self.event_file.read(&mut buf) {
-                Ok(n) if n >= 64 => out.extend(self.tracker.decode(&buf[..n])),
+                Ok(n) if n >= 64 => {
+                    out.extend(self.tracker.decode_remapped(&buf[..n], &is_remapped, now));
+                }
                 Ok(0) => break,
                 Ok(_) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
@@ -274,14 +525,35 @@ impl BragiKeySource {
 mod tests {
     use super::*;
 
+    fn bragi_report(index: Option<u8>) -> [u8; 64] {
+        let mut rep = [0u8; 64];
+        rep[3] = 0x02;
+        if let Some(idx) = index {
+            rep[4 + usize::from(idx / 8)] |= 1u8 << (idx % 8);
+        }
+        rep
+    }
+
+    fn std_report(mods: u8, extra_byte: Option<(usize, u8)>) -> [u8; 18] {
+        let mut rep = [0u8; 18];
+        rep[0] = 0x01;
+        rep[1] = mods;
+        if let Some((byte_idx, mask)) = extra_byte {
+            rep[byte_idx] |= mask;
+        }
+        rep
+    }
+
+    fn is_mac_remap(idx: u8) -> bool {
+        idx == BRAGI_KEY_LEFT_ALT || idx == BRAGI_KEY_LEFT_META
+    }
+
     #[test]
     fn decodes_galleon_alt_and_win_bitmap_events() {
         let mut tracker = BragiBitmapTracker::new();
 
         // Observed Left Alt press on hidraw12: [(3, 0x02), (17, 0x08)]
-        let mut rep = [0u8; 64];
-        rep[3] = 0x02;
-        rep[17] = 0x08;
+        let rep = bragi_report(Some(BRAGI_KEY_LEFT_ALT));
         assert_eq!(
             tracker.decode(&rep),
             vec![BragiKeyEvent {
@@ -291,9 +563,9 @@ mod tests {
         );
 
         // Release Left Alt
-        rep[17] = 0x00;
+        let zero = bragi_report(None);
         assert_eq!(
-            tracker.decode(&rep),
+            tracker.decode(&zero),
             vec![BragiKeyEvent {
                 index: BRAGI_KEY_LEFT_ALT,
                 pressed: false
@@ -301,12 +573,183 @@ mod tests {
         );
 
         // Observed Left Win press on hidraw12: [(3, 0x02), (17, 0x10)]
-        rep[17] = 0x10;
+        let win = bragi_report(Some(BRAGI_KEY_LEFT_META));
         assert_eq!(
-            tracker.decode(&rep),
+            tracker.decode(&win),
             vec![BragiKeyEvent {
                 index: BRAGI_KEY_LEFT_META,
                 pressed: true
+            }]
+        );
+    }
+
+    #[test]
+    fn holds_command_across_repeated_tab_taps_on_galleon_pulse_firmware() {
+        let mut tracker = BragiBitmapTracker::new();
+        let t0 = Instant::now();
+
+        // 1. Press & hold Command (physical left-alt = 0x6b, suppressed from hidraw10)
+        assert_eq!(
+            tracker.decode_remapped(&bragi_report(Some(BRAGI_KEY_LEFT_ALT)), is_mac_remap, t0),
+            vec![BragiKeyEvent {
+                index: BRAGI_KEY_LEFT_ALT,
+                pressed: true
+            }]
+        );
+
+        // 2. Tap Tab #1 while still holding Command: hidraw10 sets Tab, hidraw12 pulses ONLY Tab (0x2b)
+        let t1 = t0 + Duration::from_millis(500);
+        tracker.feed_std_hid_report(&std_report(0, Some((7, 0x08))), t1);
+        assert!(
+            tracker
+                .decode_remapped(&bragi_report(Some(0x2b)), is_mac_remap, t1)
+                .is_empty()
+        );
+
+        // 3. Release Tab #1: hidraw10 clears Tab, hidraw12 sends all-zeroes -> Command MUST stay held!
+        let t2 = t1 + Duration::from_millis(100);
+        tracker.feed_std_hid_report(&std_report(0, None), t2);
+        assert!(
+            tracker
+                .decode_remapped(&bragi_report(None), is_mac_remap, t2)
+                .is_empty()
+        );
+
+        // 4. Tap Tab #2 while still holding Command
+        let t3 = t2 + Duration::from_millis(400);
+        tracker.feed_std_hid_report(&std_report(0, Some((7, 0x08))), t3);
+        assert!(
+            tracker
+                .decode_remapped(&bragi_report(Some(0x2b)), is_mac_remap, t3)
+                .is_empty()
+        );
+        let t4 = t3 + Duration::from_millis(100);
+        tracker.feed_std_hid_report(&std_report(0, None), t4);
+        assert!(
+            tracker
+                .decode_remapped(&bragi_report(None), is_mac_remap, t4)
+                .is_empty()
+        );
+
+        // 5. Release Command: hidraw10 unchanged, hidraw12 sends all-zeroes -> immediate release!
+        let t5 = t4 + Duration::from_millis(300);
+        assert_eq!(
+            tracker.decode_remapped(&bragi_report(None), is_mac_remap, t5),
+            vec![BragiKeyEvent {
+                index: BRAGI_KEY_LEFT_ALT,
+                pressed: false
+            }]
+        );
+        assert!(tracker.next_deadline().is_none());
+    }
+
+    #[test]
+    fn cancels_deferred_release_when_hidraw12_beats_hidraw10_by_1ms() {
+        let mut tracker = BragiBitmapTracker::new();
+        let t0 = Instant::now();
+
+        // Hold Command + Tab
+        assert_eq!(
+            tracker.decode_remapped(&bragi_report(Some(BRAGI_KEY_LEFT_ALT)), is_mac_remap, t0),
+            vec![BragiKeyEvent {
+                index: BRAGI_KEY_LEFT_ALT,
+                pressed: true
+            }]
+        );
+        let t1 = t0 + Duration::from_millis(100);
+        tracker.feed_std_hid_report(&std_report(0, Some((7, 0x08))), t1);
+        assert!(
+            tracker
+                .decode_remapped(&bragi_report(Some(0x2b)), is_mac_remap, t1)
+                .is_empty()
+        );
+
+        // Tab released, but hidraw12 all-zeroes arrives 1ms BEFORE hidraw10 clears Tab!
+        let t2 = t1 + Duration::from_millis(80);
+        assert!(
+            tracker
+                .decode_remapped(&bragi_report(None), is_mac_remap, t2)
+                .is_empty()
+        );
+        assert!(tracker.next_deadline().is_some());
+
+        // 1ms later hidraw10 clears Tab -> cancels pending Command release!
+        let t3 = t2 + Duration::from_millis(1);
+        tracker.feed_std_hid_report(&std_report(0, None), t3);
+        assert!(tracker.next_deadline().is_none());
+        assert!(
+            tracker
+                .flush_pending_releases(t3 + Duration::from_millis(10))
+                .is_empty()
+        );
+
+        // Now user actually lifts Command -> releases immediately
+        let t4 = t3 + Duration::from_millis(50);
+        assert_eq!(
+            tracker.decode_remapped(&bragi_report(None), is_mac_remap, t4),
+            vec![BragiKeyEvent {
+                index: BRAGI_KEY_LEFT_ALT,
+                pressed: false
+            }]
+        );
+    }
+
+    #[test]
+    fn releases_command_after_grace_window_if_lifted_before_tab() {
+        let mut tracker = BragiBitmapTracker::new();
+        let t0 = Instant::now();
+
+        tracker.decode_remapped(&bragi_report(Some(BRAGI_KEY_LEFT_ALT)), is_mac_remap, t0);
+        let t1 = t0 + Duration::from_millis(50);
+        tracker.feed_std_hid_report(&std_report(0, Some((7, 0x08))), t1);
+        tracker.decode_remapped(&bragi_report(Some(0x2b)), is_mac_remap, t1);
+
+        // User releases Command while Tab is still held on hidraw10
+        let t2 = t1 + Duration::from_millis(50);
+        assert!(
+            tracker
+                .decode_remapped(&bragi_report(None), is_mac_remap, t2)
+                .is_empty()
+        );
+        let deadline = tracker.next_deadline().expect("grace deadline armed");
+
+        // Grace expires without Tab lifting -> Command releases cleanly!
+        assert_eq!(
+            tracker.flush_pending_releases(deadline),
+            vec![BragiKeyEvent {
+                index: BRAGI_KEY_LEFT_ALT,
+                pressed: false
+            }]
+        );
+    }
+
+    #[test]
+    fn supports_command_shift_tab_and_cumulative_firmware() {
+        let mut tracker = BragiBitmapTracker::new();
+        let t0 = Instant::now();
+
+        // Press Command (0x6b), Shift (mod bit 0x02), Tab (byte 7 bit 0x08) on cumulative firmware
+        assert_eq!(
+            tracker.decode_remapped(&bragi_report(Some(BRAGI_KEY_LEFT_ALT)), is_mac_remap, t0),
+            vec![BragiKeyEvent {
+                index: BRAGI_KEY_LEFT_ALT,
+                pressed: true
+            }]
+        );
+        let t1 = t0 + Duration::from_millis(20);
+        tracker.feed_std_hid_report(&std_report(0x02, None), t1);
+        let mut cum = bragi_report(Some(BRAGI_KEY_LEFT_ALT));
+        cum[4 + usize::from(BRAGI_KEY_LEFT_SHIFT / 8)] |= 1u8 << (BRAGI_KEY_LEFT_SHIFT % 8);
+        assert!(tracker.decode_remapped(&cum, is_mac_remap, t1).is_empty());
+
+        // Release Command while Shift stays set in cumulative bitmap -> exact bit release!
+        let t2 = t1 + Duration::from_millis(20);
+        let shift_only = bragi_report(Some(BRAGI_KEY_LEFT_SHIFT));
+        assert_eq!(
+            tracker.decode_remapped(&shift_only, is_mac_remap, t2),
+            vec![BragiKeyEvent {
+                index: BRAGI_KEY_LEFT_ALT,
+                pressed: false
             }]
         );
     }

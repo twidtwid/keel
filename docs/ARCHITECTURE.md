@@ -34,9 +34,10 @@ keel/
    - Reads key, dial, and touchstrip reports non-blockingly, coalescing consecutive same-dial rotation steps within each batch.
    - Tracks held virtual `uinput` keys per physical key slot so switching pages while holding a key never leaves it stuck.
    - Cleanly detaches decks on `POLLHUP`/`POLLERR` or fatal `ENODEV` without busy-spinning.
-5. **Bragi monitor fd & `MI_02` key bridge**:
+5. **Bragi monitor fd, `MI_02` key bridge & unified `evdev` passthrough**:
    - Monitors unsolicited IN traffic on the Bragi vendor `hidraw` fd to politely yield for 60 s when Corsair Web Hub opens the keyboard (without sending disruptive teardown writes over Web Hub's session) and schedules a timer to re-acquire automatically after backoff.
    - Reads raw `MI_02` key bitmaps while in `mode 2` and synthesizes configured remapped keys to `/dev/uinput` only if standard HID `MI_00` did not already emit them.
+   - Simultaneously grabs (`EVIOCGRAB`) only the Bragi keyboard's standard `evdev` node and forwards its keystrokes into the **same** `Keel Virtual Keyboard` `uinput` device so Hyprland maintains one unified `xkb_state` (ensuring repeated chords like `Cmd+Tab+Tab` and `Cmd+=+=` work identically to native hardware). Ungrabs immediately on `onboard` mode, Web Hub yield, or exit.
 
 ### Timeout scheduling
 

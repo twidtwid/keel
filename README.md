@@ -50,7 +50,7 @@ install -Dm755 target/release/keel ~/.local/bin/keel
 sudo install -Dm644 packaging/70-keel.rules /etc/udev/rules.d/70-keel.rules
 sudo install -Dm644 packaging/keel-uinput.conf /etc/modules-load.d/keel-uinput.conf
 sudo udevadm control --reload-rules
-sudo udevadm trigger --subsystem-match=hidraw --subsystem-match=usb --subsystem-match=misc
+sudo udevadm trigger --subsystem-match=hidraw --subsystem-match=usb --subsystem-match=input --subsystem-match=misc
 sudo modprobe uinput
 
 install -Dm644 packaging/keel.service ~/.config/systemd/user/keel.service

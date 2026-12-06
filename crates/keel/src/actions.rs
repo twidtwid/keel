@@ -1,13 +1,20 @@
 use anyhow::{Context, Result};
 use evdev::uinput::VirtualDevice;
-use evdev::{AttributeSet, EventType, InputEvent, KeyCode};
+use evdev::{AttributeSet, AttributeSetRef, Device, EventType, InputEvent, KeyCode};
 use nix::sys::signal::SigSet;
 use std::collections::BTreeSet;
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, OnceLock};
+use std::thread;
+use std::time::{Duration, Instant};
 
-/// Virtual `uinput` keypad / modifier bridge.
+/// Virtual `uinput` keyboard / keypad / modifier bridge.
+///
+/// Registers the full standard keyboard keycode range so both grabbed Galleon evdev
+/// passthrough keys and Bragi `MI_02` bridged modifiers originate from a single
+/// Wayland/Hyprland keyboard device with one unified `xkb_state`.
 pub struct VirtualKeypad {
     dev: Option<VirtualDevice>,
     held: BTreeSet<KeyCode>,
@@ -28,33 +35,42 @@ impl VirtualKeypad {
         }
     }
 
-    /// Pre-create the virtual uinput device so Hyprland registers it before the first keypress.
-    pub fn warm(&mut self) -> Result<()> {
-        let _ = self.ensure_open()?;
+    /// Pre-create the virtual uinput device, unioning any extra keycodes from a physical keyboard.
+    pub fn warm_with_keys(&mut self, extra: Option<&AttributeSetRef<KeyCode>>) -> Result<()> {
+        let _ = self.ensure_open(extra)?;
         Ok(())
     }
 
-    fn ensure_open(&mut self) -> Result<&mut VirtualDevice> {
+    fn ensure_open(
+        &mut self,
+        extra: Option<&AttributeSetRef<KeyCode>>,
+    ) -> Result<&mut VirtualDevice> {
         if self.dev.is_none() {
             let mut keys = AttributeSet::<KeyCode>::new();
+            // Full standard Linux keyboard range (KEY_ESC..=KEY_MICMUTE) + keypad/modifiers.
+            for code in 1..=248u16 {
+                keys.insert(KeyCode::new(code));
+            }
             for code in SUPPORTED_KEYS {
                 keys.insert(*code);
             }
+            if let Some(extra_keys) = extra {
+                for code in extra_keys.iter() {
+                    keys.insert(code);
+                }
+            }
             let dev = VirtualDevice::builder()?
-                .name("Keel Virtual Keypad")
+                .name("Keel Virtual Keyboard")
                 .with_keys(&keys)?
                 .build()
-                .context("failed to create /dev/uinput virtual keypad (check uinput module & uaccess rules)")?;
+                .context("failed to create /dev/uinput virtual keyboard (check uinput module & uaccess rules)")?;
             self.dev = Some(dev);
         }
         Ok(self.dev.as_mut().expect("initialized above"))
     }
 
-    pub fn set_key(&mut self, name: &str, pressed: bool) -> Result<()> {
-        let Some(code) = parse_key_code(name) else {
-            anyhow::bail!("unsupported virtual key '{name}'");
-        };
-        let dev = self.ensure_open()?;
+    pub fn emit_key_code(&mut self, code: KeyCode, pressed: bool) -> Result<()> {
+        let dev = self.ensure_open(None)?;
         let ev = InputEvent::new(EventType::KEY.0, code.0, i32::from(pressed));
         dev.emit(&[ev])?;
         if pressed {
@@ -63,6 +79,13 @@ impl VirtualKeypad {
             self.held.remove(&code);
         }
         Ok(())
+    }
+
+    pub fn set_key(&mut self, name: &str, pressed: bool) -> Result<()> {
+        let Some(code) = parse_key_code(name) else {
+            anyhow::bail!("unsupported virtual key '{name}'");
+        };
+        self.emit_key_code(code, pressed)
     }
 
     pub fn release_all(&mut self) {
@@ -77,6 +100,125 @@ impl VirtualKeypad {
                 .collect();
             let _ = dev.emit(&evs);
         }
+    }
+}
+
+/// Exclusive `EVIOCGRAB` passthrough for a Bragi keyboard's standard `evdev` interface.
+///
+/// Active only while Bragi host mode (`mode 2`) and `[rgb.host_key_remaps]` are both enabled,
+/// merging physical keystrokes and bridged `MI_02` modifiers into one `uinput` keyboard so
+/// Hyprland keeps a single unified `xkb_state` (fixing repeated `Cmd+Tab`, `Cmd+=`, `Alt+Left`).
+pub struct EvdevPassthrough {
+    name: String,
+    dev: Device,
+    grabbed: bool,
+}
+
+impl EvdevPassthrough {
+    pub fn discover_keyboard(vid: u16, pid: u16) -> Option<Self> {
+        for (_path, dev) in evdev::enumerate() {
+            let id = dev.input_id();
+            if id.vendor() != vid || id.product() != pid {
+                continue;
+            }
+            let has_typing_keys = dev
+                .supported_keys()
+                .is_some_and(|k| k.contains(KeyCode::KEY_A) && k.contains(KeyCode::KEY_TAB));
+            if !has_typing_keys {
+                continue;
+            }
+            if let Err(err) = dev.set_nonblocking(true) {
+                eprintln!("keel: warning: could not set nonblocking on evdev keyboard: {err}");
+                return None;
+            }
+            let name = dev.name().unwrap_or("Bragi Keyboard").to_string();
+            return Some(Self {
+                name,
+                dev,
+                grabbed: false,
+            });
+        }
+        None
+    }
+
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    #[must_use]
+    pub fn fd(&self) -> RawFd {
+        self.dev.as_raw_fd()
+    }
+
+    #[must_use]
+    pub fn is_grabbed(&self) -> bool {
+        self.grabbed
+    }
+
+    #[must_use]
+    pub fn supported_keys(&self) -> Option<&AttributeSetRef<KeyCode>> {
+        self.dev.supported_keys()
+    }
+
+    pub fn set_grabbed(&mut self, want: bool) -> Result<()> {
+        if want == self.grabbed {
+            return Ok(());
+        }
+        if want {
+            // Wait briefly for any currently pressed physical key (e.g. Enter right after
+            // running `keel rgb set theme`) to release before grabbing, preventing stuck keys.
+            let deadline = Instant::now() + Duration::from_millis(300);
+            while Instant::now() < deadline {
+                let any_held = self
+                    .dev
+                    .get_key_state()
+                    .map(|s| s.iter().next().is_some())
+                    .unwrap_or(false);
+                if !any_held {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+            self.dev
+                .grab()
+                .with_context(|| format!("EVIOCGRAB failed on {}", self.name))?;
+            self.grabbed = true;
+            // Drain any stale buffered events from before the grab.
+            let _ = self.read_key_events();
+        } else {
+            let _ = self.dev.ungrab();
+            self.grabbed = false;
+        }
+        Ok(())
+    }
+
+    /// Read pending `EV_KEY` press (`1`) and release (`0`) events non-blockingly.
+    /// Autorepeat (`2`) is skipped because Wayland compositors generate software repeat.
+    pub fn read_key_events(&mut self) -> Result<Vec<(KeyCode, bool)>> {
+        let mut out = Vec::new();
+        loop {
+            match self.dev.fetch_events() {
+                Ok(iter) => {
+                    for ev in iter {
+                        if ev.event_type() == EventType::KEY && (ev.value() == 0 || ev.value() == 1)
+                        {
+                            out.push((KeyCode::new(ev.code()), ev.value() == 1));
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e).context("evdev keyboard read failed"),
+            }
+        }
+        Ok(out)
+    }
+}
+
+impl Drop for EvdevPassthrough {
+    fn drop(&mut self) {
+        let _ = self.set_grabbed(false);
     }
 }
 

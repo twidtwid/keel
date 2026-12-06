@@ -40,9 +40,10 @@ All protocol code in `keel` is clean-room MIT Rust derived from public USB HID s
 
 - **Discovery:** Vendor event endpoint `06 42 ff 09 02` (`0xFF42/0x02`) paired with the same USB parent's standard keyboard endpoint `05 01 09 06` (`0x01/0x06`, `MI_00`).
 - **Why it exists:** While Bragi is in `mode 2` (`HOST_CONTROLLED`), Corsair firmware suppresses keys that have onboard Web Hub remaps (e.g., macOS Command/Option swap) from standard USB HID `MI_00` and reports them exclusively as raw physical key bitmaps on `MI_02`.
-- **`MI_02` report (64 bytes):** `[0..3] = 00 00 00`, `[3] = 0x02`, `[4..64]` = 60-byte bitmap where key `idx` is bit `idx & 7` of `report[4 + (idx >> 3)]`.
+- **`MI_02` report (64 bytes):** `[0..3] = 00 00 00`, `[3] = 0x02`, `[4..64]` = 60-byte key field where key `idx` is bit `idx & 7` of `report[4 + (idx >> 3)]`.
   - Modifier indices (`report[17]`): `0x69` LCtrl, `0x6a` LShift, `0x6b` LAlt (`0x08`), `0x6c` LMeta (`0x10`), `0x6d` RCtrl, `0x6e` RShift, `0x6f` RAlt, `0x70` RMeta.
-- **Double-emission guard:** `keel` observes standard HID modifier bits (`buf[1]` on `MI_00` Report ID `0x01`) and only emits a configured remap to `/dev/uinput` when `MI_00` did not already report that modifier active.
+  - **Pulse-vs-bitmap quirk (Galleon 100 SD fw `2.3.88`):** `MI_02` is **not** a cumulative held-key bitmap on Galleon `2.3.88` — each key press emits a single-bit pulse for only the newly pressed key, and each key release emits an all-zeroes payload (`00 00 00 02 00 ...`). `keel-bragi` correlates `MI_02` all-zeroes releases against standard NKRO key releases on `MI_00` (`Report ID 0x01`, bytes `1..18`) with a 4 ms USB-ordering grace window so held suppressed modifiers stay active across repeated chords (`Cmd+Tab+Tab`, `Cmd+=+=`, `Cmd+Shift+Tab`, `Alt+Left`) while still releasing immediately on lift (and also supporting cumulative-bitmap Bragi firmware).
+- **Double-emission guard & unified `xkb_state`:** `keel` observes standard HID modifier bits (`buf[1]` on `MI_00` Report ID `0x01`) and only emits a configured remap to `/dev/uinput` when `MI_00` did not already report that modifier active. Because Wayland/Hyprland tracks `xkb_state` per keyboard device, `keel` also grabs the Bragi keyboard's `evdev` node (`EVIOCGRAB`, waiting briefly for any held key to release first) while `mode 2` + `host_key_remaps` are active and forwards normal keystrokes to the same `Keel Virtual Keyboard` `uinput` device so held bridged modifiers share one unified `xkb_state`.
 
 ## 3. USB HID LampArray (Usage Page `0x59`)
 
