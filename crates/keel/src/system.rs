@@ -161,9 +161,10 @@ pub fn fetch_live_preview_system(
 fn system_worker_loop(shared: Arc<(Mutex<SharedSystem>, Condvar)>, wake_tx: Arc<OwnedFd>) {
     let (lock, cvar) = &*shared;
     let mut prev_cpu: Option<(u64, u64)> = read_proc_stat();
+    let mut seen_kick: u64 = 0;
 
     loop {
-        let (active, shutdown, last_kick) = {
+        let (active, shutdown, last_kick, kicked) = {
             let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
             while !st.active && !st.shutdown {
                 st = cvar.wait(st).unwrap_or_else(|e| e.into_inner());
@@ -171,10 +172,16 @@ fn system_worker_loop(shared: Arc<(Mutex<SharedSystem>, Condvar)>, wake_tx: Arc<
             if st.shutdown {
                 return;
             }
-            (st.active, st.shutdown, st.kick_seq)
+            let kicked = st.kick_seq != seen_kick;
+            seen_kick = st.kick_seq;
+            (st.active, st.shutdown, st.kick_seq, kicked)
         };
         if shutdown || !active {
             continue;
+        }
+        if kicked {
+            // Brief settle so detached `hyprctl dispatch` completes before we query active workspace
+            thread::sleep(Duration::from_millis(75));
         }
 
         let cur_cpu = read_proc_stat();
@@ -318,13 +325,19 @@ fn query_hyprland_workspaces() -> (Option<i32>, Vec<i32>) {
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     reset_child_signals(&mut active_cmd);
-    let active = active_cmd
+    let active_json = active_cmd
         .output()
         .ok()
         .filter(|o| o.status.success())
-        .and_then(|o| serde_json::from_slice::<serde_json::Value>(&o.stdout).ok())
+        .and_then(|o| serde_json::from_slice::<serde_json::Value>(&o.stdout).ok());
+    let active_id = active_json
+        .as_ref()
         .and_then(|v| v.get("id").and_then(serde_json::Value::as_i64))
         .map(|id| id as i32);
+    let active_monitor = active_json
+        .as_ref()
+        .and_then(|v| v.get("monitor").and_then(serde_json::Value::as_str))
+        .map(str::to_string);
 
     let mut all_cmd = Command::new("hyprctl");
     all_cmd
@@ -333,31 +346,66 @@ fn query_hyprland_workspaces() -> (Option<i32>, Vec<i32>) {
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     reset_child_signals(&mut all_cmd);
-    let occupied = all_cmd
+    let raw_workspaces: Vec<(i32, Option<String>, i64)> = all_cmd
         .output()
         .ok()
         .filter(|o| o.status.success())
         .and_then(|o| serde_json::from_slice::<serde_json::Value>(&o.stdout).ok())
         .and_then(|v| v.as_array().cloned())
         .map(|arr| {
-            let mut ids: Vec<i32> = arr
-                .iter()
+            arr.iter()
                 .filter_map(|w| {
                     let id = w.get("id")?.as_i64()? as i32;
+                    let mon = w
+                        .get("monitor")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string);
                     let wins = w
                         .get("windows")
                         .and_then(serde_json::Value::as_i64)
                         .unwrap_or(1);
-                    (id > 0 && wins > 0).then_some(id)
+                    Some((id, mon, wins))
                 })
-                .collect();
-            ids.sort_unstable();
-            ids.dedup();
-            ids
+                .collect()
         })
         .unwrap_or_default();
 
-    (active, occupied)
+    normalize_monitor_workspaces(active_id, active_monitor.as_deref(), &raw_workspaces)
+}
+
+/// Convert Hyprland's global workspace IDs into Omarchy's per-monitor 1..=10 slot numbers
+/// (each monitor owns a 10-workspace block: 1..10, 11..20, 21..30, etc.), scoped to the
+/// focused monitor so the Stream Deck matches the Omarchy bar 1:1.
+fn normalize_monitor_workspaces(
+    active_id: Option<i32>,
+    active_monitor: Option<&str>,
+    workspaces: &[(i32, Option<String>, i64)],
+) -> (Option<i32>, Vec<i32>) {
+    let to_slot = |id: i32| ((id - 1).rem_euclid(10)) + 1;
+    let active_block = active_id.filter(|&id| id > 0).map(|id| (id - 1) / 10);
+    let active_slot = active_id.filter(|&id| id > 0).map(to_slot);
+
+    let mut occupied: Vec<i32> = workspaces
+        .iter()
+        .filter_map(|(id, mon, wins)| {
+            if *id <= 0 || *wins <= 0 {
+                return None;
+            }
+            if let Some(target_mon) = active_monitor {
+                if mon.as_deref() != Some(target_mon) {
+                    return None;
+                }
+            } else if let Some(blk) = active_block
+                && (*id - 1) / 10 != blk
+            {
+                return None;
+            }
+            Some(to_slot(*id))
+        })
+        .collect();
+    occupied.sort_unstable();
+    occupied.dedup();
+    (active_slot, occupied)
 }
 
 fn query_nightlight_enabled() -> Option<bool> {
@@ -393,5 +441,20 @@ mod tests {
         let (used, total) = parse_meminfo(raw).unwrap();
         assert!((total - 32.0).abs() < 0.01);
         assert!((used - 16.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn normalizes_omarchy_per_monitor_workspace_blocks() {
+        let workspaces = vec![
+            (1, Some("eDP-1".to_string()), 2),
+            (2, Some("eDP-1".to_string()), 1),
+            (11, Some("DP-1".to_string()), 3),
+            (12, Some("DP-1".to_string()), 2),
+            (15, Some("DP-1".to_string()), 2),
+            (-98, Some("DP-1".to_string()), 1),
+        ];
+        let (active, occ) = normalize_monitor_workspaces(Some(11), Some("DP-1"), &workspaces);
+        assert_eq!(active, Some(1));
+        assert_eq!(occ, vec![1, 2, 5]);
     }
 }

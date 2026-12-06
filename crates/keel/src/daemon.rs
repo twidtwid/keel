@@ -4,7 +4,8 @@ use crate::actions::{
     spawn_shell, toggle_mute,
 };
 use crate::agents_ui::{
-    TileLiveState, build_dashboard_rows, format_context_toast, format_usage_toast, resolve_key_tile,
+    DialLiveContext, TileLiveState, build_dashboard_rows, build_dial_hints, format_context_toast,
+    format_usage_toast, resolve_key_tile,
 };
 use crate::compositor::RgbCompositor;
 use crate::ipc::{
@@ -22,7 +23,7 @@ use keel_core::{
     OmarchyTheme, Rgb, RgbDevice, RgbKind, RgbMode, ScreenLayout, ThemeStyle,
 };
 use keel_render::{
-    DialHint, FontSet, ScreenModel, SystemHudModel, encode_for_deck, encode_jpeg, render_key_tile,
+    FontSet, ScreenModel, SystemHudModel, encode_for_deck, encode_jpeg, render_key_tile,
     render_screen, screen_shows_clock,
 };
 use keel_streamdeck::HidrawDeckDevice;
@@ -457,6 +458,24 @@ impl ManagedDeck {
         }
     }
 
+    fn has_media_dial(&self) -> bool {
+        self.screen.size().is_some()
+            && self
+                .config
+                .effective_dials(self.active_page)
+                .iter()
+                .any(|d| matches!(d.turn.as_ref(), Some(ActionConfig::Media { .. })))
+    }
+
+    fn has_workspace_dial(&self) -> bool {
+        self.screen.size().is_some()
+            && self
+                .config
+                .effective_dials(self.active_page)
+                .iter()
+                .any(|d| matches!(d.turn.as_ref(), Some(ActionConfig::WorkspaceStep)))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn build_screen_model(
         &self,
@@ -478,68 +497,41 @@ impl ManagedDeck {
 
         let raw_page_name = self.current_page_name();
         let page_name = tr.localize_page(&raw_page_name).to_string();
-        let dials = self
-            .config
-            .effective_dials(self.active_page)
-            .iter()
-            .map(|d| {
-                let loc_title = tr.localize_dial_title(&d.title).to_string();
-                let (value, progress, accent) = match d.turn.as_ref() {
-                    Some(ActionConfig::Page { .. }) => (page_name.clone(), None, None),
-                    Some(ActionConfig::Volume { .. }) => {
-                        if volume.1 {
-                            (tr.muted.to_string(), Some(0.0), Some(theme.red))
-                        } else {
-                            let pct = volume.0;
-                            (
-                                pct.map_or_else(|| "—".to_string(), |v| format!("{v}%")),
-                                pct.map(|v| f32::from(v) / 100.0),
-                                None,
-                            )
-                        }
-                    }
-                    Some(ActionConfig::RgbBrightness { .. }) => (
-                        format!("{rgb_brightness}%"),
-                        Some(f32::from(rgb_brightness) / 100.0),
-                        None,
-                    ),
-                    Some(ActionConfig::WorkspaceStep) => (tr.prev_next.to_string(), None, None),
-                    Some(ActionConfig::Media { command })
-                        if command.eq_ignore_ascii_case("step") =>
-                    {
-                        (tr.prev_next.to_string(), None, None)
-                    }
-                    Some(ActionConfig::Media { command })
-                        if command.eq_ignore_ascii_case("source-step") =>
-                    {
-                        let m = media.snapshot();
-                        let src = if m.has_media && !m.source.is_empty() {
-                            m.source
-                        } else {
-                            tr.prev_next.to_string()
-                        };
-                        (src, None, None)
-                    }
-                    Some(ActionConfig::AgentBucketStep) => (tr.prev_next.to_string(), None, None),
-                    Some(ActionConfig::FocusTimer { .. }) => (
-                        timer.formatted_remaining(),
-                        Some(timer.progress()),
-                        if timer.is_running() {
-                            Some(theme.green)
-                        } else {
-                            None
-                        },
-                    ),
-                    _ => (tr.ready.to_string(), None, None),
-                };
-                DialHint {
-                    title: loc_title,
-                    value,
-                    accent,
-                    progress,
-                }
-            })
-            .collect();
+
+        let media_snap = if layout == ScreenLayout::Media || self.has_media_dial() {
+            Some(media.snapshot())
+        } else {
+            None
+        };
+        let sys_snap = if layout == ScreenLayout::System || self.has_workspace_dial() {
+            Some(system.snapshot())
+        } else {
+            None
+        };
+        let focus_remaining = timer.formatted_remaining();
+        let dial_ctx = DialLiveContext {
+            page_name: &page_name,
+            page_index: self.active_page,
+            page_count: self.config.pages.len().max(1),
+            volume_percent: volume.0,
+            muted: volume.1,
+            rgb_brightness,
+            rgb_style: rgb_style.name(),
+            active_workspace: sys_snap.as_ref().and_then(|s| s.active_workspace),
+            occupied_workspaces: sys_snap
+                .as_ref()
+                .map_or(&[], |s| s.occupied_workspaces.as_slice()),
+            media: media_snap.as_ref(),
+            focus_remaining: &focus_remaining,
+            focus_progress: timer.progress(),
+            focus_running: timer.is_running(),
+        };
+        let dials = build_dial_hints(
+            self.config.effective_dials(self.active_page),
+            &dial_ctx,
+            locale,
+            theme,
+        );
 
         let agent_rows = if layout == ScreenLayout::Agents {
             build_dashboard_rows(agents, locale, theme)
@@ -547,12 +539,12 @@ impl ManagedDeck {
             Vec::new()
         };
         let media_now = if layout == ScreenLayout::Media {
-            Some(media.snapshot())
+            media_snap
         } else {
             None
         };
         let system_hud = if layout == ScreenLayout::System {
-            let sys = system.snapshot();
+            let sys = sys_snap.unwrap_or_else(|| system.snapshot());
             let t_st = timer.status();
             Some(SystemHudModel {
                 active_workspace: sys.active_workspace,
@@ -690,6 +682,7 @@ pub struct Daemon {
     agents: AgentStore,
     agent_alerts: LowAlertTracker,
     media: MediaService,
+    last_media_meta_seq: u64,
     system: SystemService,
     timer: FocusTimer,
     notifications: NotificationBridge,
@@ -816,6 +809,7 @@ impl Daemon {
             agents,
             agent_alerts,
             media,
+            last_media_meta_seq: 0,
             system,
             timer: FocusTimer::default(),
             notifications,
@@ -922,13 +916,23 @@ impl Daemon {
                 );
             }
 
-            // Sync background media/system workers with active screen layouts
-            let any_media_screen = self.decks.iter().any(|d| {
-                d.screen.size().is_some() && d.effective_screen_layout() == ScreenLayout::Media
+            // Sync background media/system workers with active screen layouts & live dials
+            let any_media_viz = self.decks.iter().any(|d| {
+                d.screen
+                    .size()
+                    .is_some_and(|(w, h)| screen_shows_clock(w, h))
+                    && d.effective_screen_layout() == ScreenLayout::Media
             });
-            self.media.set_active(any_media_screen);
+            let any_media_meta = any_media_viz
+                || self.decks.iter().any(|d| {
+                    (d.screen.size().is_some()
+                        && d.effective_screen_layout() == ScreenLayout::Media)
+                        || d.has_media_dial()
+                });
+            self.media.set_active(any_media_meta, any_media_viz);
             let any_system_screen = self.decks.iter().any(|d| {
-                d.screen.size().is_some() && d.effective_screen_layout() == ScreenLayout::System
+                (d.screen.size().is_some() && d.effective_screen_layout() == ScreenLayout::System)
+                    || d.has_workspace_dial()
             });
             self.system.set_active(any_system_screen);
 
@@ -1150,10 +1154,15 @@ impl Daemon {
 
             // 3c. Live Omarchy media status / album art / subtle audio visualizer updates
             if media_ready && self.media.drain_wakeup() {
+                let meta_seq = self.media.metadata_seq();
+                let meta_changed = meta_seq != self.last_media_meta_seq;
+                self.last_media_meta_seq = meta_seq;
                 for d in &mut self.decks {
                     if d.screen.size().is_some()
                         && d.effective_screen_layout() == ScreenLayout::Media
                     {
+                        d.mark_screen_dirty();
+                    } else if meta_changed && d.has_media_dial() {
                         d.mark_screen_dirty();
                     }
                 }
@@ -1166,6 +1175,8 @@ impl Daemon {
                         && d.effective_screen_layout() == ScreenLayout::System
                     {
                         d.mark_live_widgets_dirty();
+                    } else if d.has_workspace_dial() {
+                        d.mark_screen_dirty();
                     }
                 }
             }

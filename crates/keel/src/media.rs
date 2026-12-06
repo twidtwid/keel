@@ -49,8 +49,10 @@ struct OmarchyMediaStatus {
 #[derive(Debug, Default)]
 struct SharedState {
     active: bool,
+    viz_active: bool,
     shutdown: bool,
     kick_seq: u64,
+    meta_seq: u64,
     snapshot: MediaNowPlaying,
     /// Track metadata fingerprint so art & playing transitions are detected cleanly.
     art_key: Option<(String, Option<SystemTime>)>,
@@ -132,23 +134,37 @@ impl MediaService {
         got
     }
 
-    /// Enable or pause background media polling & visualizer capture.
-    pub fn set_active(&self, active: bool) {
+    /// Enable or pause background media metadata polling and optional PipeWire audio visualizer.
+    pub fn set_active(&self, active: bool, viz_active: bool) {
+        let viz_active = active && viz_active;
         let (lock, cvar) = &*self.shared;
         let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if st.active == active {
+        if st.active == active && st.viz_active == viz_active {
             return;
         }
+        let was_active = st.active;
         st.active = active;
-        if active {
+        st.viz_active = viz_active;
+        if active && !was_active {
             st.kick_seq = st.kick_seq.wrapping_add(1);
-        } else {
+        }
+        if !viz_active {
             st.snapshot.levels.clear();
             stop_visualizer_child(&self.viz_pid);
         }
         drop(st);
         cvar.notify_all();
         self.viz_cvar.notify_all();
+    }
+
+    /// Monotonic counter incremented whenever track metadata (title/artist/source/playing) changes.
+    #[must_use]
+    pub fn metadata_seq(&self) -> u64 {
+        self.shared
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .meta_seq
     }
 
     /// Trigger an immediate metadata poll (e.g. right after pressing Play/Pause, Next, or Source).
@@ -311,7 +327,10 @@ fn metadata_worker_loop(
                 st.art_key = next_art_key;
                 changed = true;
             }
-            if !st.snapshot.playing || !st.snapshot.has_media {
+            if changed {
+                st.meta_seq = st.meta_seq.wrapping_add(1);
+            }
+            if !st.viz_active || !st.snapshot.playing || !st.snapshot.has_media {
                 stop_visualizer_child(&viz_pid);
             }
         }
@@ -351,7 +370,7 @@ fn visualizer_worker_loop(
     loop {
         {
             let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-            while !st.shutdown && !(st.active && st.snapshot.has_media && st.snapshot.playing) {
+            while !st.shutdown && !(st.viz_active && st.snapshot.has_media && st.snapshot.playing) {
                 st = viz_cvar.wait(st).unwrap_or_else(|e| e.into_inner());
             }
             if st.shutdown {
@@ -401,7 +420,7 @@ fn visualizer_worker_loop(
             // Re-check active && playing cleanly without holding lock during read
             {
                 let st = lock.lock().unwrap_or_else(|e| e.into_inner());
-                if st.shutdown || !(st.active && st.snapshot.has_media && st.snapshot.playing) {
+                if st.shutdown || !(st.viz_active && st.snapshot.has_media && st.snapshot.playing) {
                     should_stop.store(true, Ordering::Relaxed);
                     break;
                 }

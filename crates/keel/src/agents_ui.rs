@@ -1,9 +1,11 @@
 use keel_core::{
-    ActionConfig, AgentSnapshot, AgentStore, KeyConfig, Locale, OmarchyTheme, Rgb, ThemeMode,
-    agent_logo_path, format_compact_tokens, normalize_agent_id, provider_accent,
-    short_agent_header,
+    ActionConfig, AgentSnapshot, AgentStore, DialConfig, KeyConfig, Locale, OmarchyTheme, Rgb,
+    Strings, ThemeMode, agent_logo_path, format_compact_tokens, normalize_agent_id,
+    provider_accent, short_agent_header,
 };
-use keel_render::{AgentDashboardRow, KeyTileModel, TileGlyph, TileWidget};
+use keel_render::{
+    AgentDashboardRow, DialFooter, DialHint, KeyTileModel, MediaNowPlaying, TileGlyph, TileWidget,
+};
 use std::path::PathBuf;
 
 /// Live desktop & daemon toggles reflected dynamically on Stream Deck key tiles.
@@ -496,5 +498,221 @@ fn shorten_model_name(raw: &str) -> String {
         trimmed.to_string()
     } else {
         trimmed.chars().take(10).collect()
+    }
+}
+
+/// Live desktop & daemon state projected onto Stream Deck+ touchstrip dial columns.
+pub struct DialLiveContext<'a> {
+    pub page_name: &'a str,
+    pub page_index: usize,
+    pub page_count: usize,
+    pub volume_percent: Option<u8>,
+    pub muted: bool,
+    pub rgb_brightness: u8,
+    pub rgb_style: &'a str,
+    pub active_workspace: Option<i32>,
+    pub occupied_workspaces: &'a [i32],
+    pub media: Option<&'a MediaNowPlaying>,
+    pub focus_remaining: &'a str,
+    pub focus_progress: f32,
+    pub focus_running: bool,
+}
+
+/// Build rich, localized `DialHint` models shared identically by the live daemon and `keel preview`.
+#[must_use]
+pub fn build_dial_hints(
+    dials: &[DialConfig],
+    ctx: &DialLiveContext<'_>,
+    locale: Locale,
+    theme: &OmarchyTheme,
+) -> Vec<DialHint> {
+    let tr = locale.strings();
+    dials
+        .iter()
+        .map(|d| {
+            let loc_title = tr.localize_dial_title(&d.title).to_string();
+            let press_badge = dial_press_badge(d.press.as_ref(), tr);
+            match d.turn.as_ref() {
+                Some(ActionConfig::Page { .. }) => DialHint {
+                    title: loc_title,
+                    value: ctx.page_name.to_string(),
+                    glyph: Some(TileGlyph::PageNext),
+                    badge: Some(format!("{}/{}", ctx.page_index + 1, ctx.page_count.max(1))),
+                    accent: None,
+                    footer: Some(DialFooter::PageDots {
+                        active: ctx.page_index,
+                        total: ctx.page_count.max(1),
+                    }),
+                },
+                Some(ActionConfig::Volume { .. }) => {
+                    if ctx.muted {
+                        DialHint {
+                            title: loc_title,
+                            value: tr.muted.to_string(),
+                            glyph: Some(TileGlyph::Mute),
+                            badge: Some(tr.unmute.to_string()),
+                            accent: Some(theme.red),
+                            footer: Some(DialFooter::Progress(0.0)),
+                        }
+                    } else {
+                        DialHint {
+                            title: loc_title,
+                            value: ctx
+                                .volume_percent
+                                .map_or_else(|| "—".to_string(), |v| format!("{v}%")),
+                            glyph: Some(TileGlyph::VolUp),
+                            badge: press_badge,
+                            accent: None,
+                            footer: ctx
+                                .volume_percent
+                                .map(|v| DialFooter::Progress(f32::from(v) / 100.0)),
+                        }
+                    }
+                }
+                Some(ActionConfig::RgbBrightness { .. }) => DialHint {
+                    title: loc_title,
+                    value: format!("{}%", ctx.rgb_brightness),
+                    glyph: Some(TileGlyph::Style),
+                    badge: Some(title_case_ascii(ctx.rgb_style)),
+                    accent: None,
+                    footer: Some(DialFooter::Progress(f32::from(ctx.rgb_brightness) / 100.0)),
+                },
+                Some(ActionConfig::WorkspaceStep) => {
+                    let has_ws =
+                        ctx.active_workspace.is_some() || !ctx.occupied_workspaces.is_empty();
+                    DialHint {
+                        title: loc_title,
+                        value: ctx
+                            .active_workspace
+                            .map_or_else(|| tr.prev_next.to_string(), |id| format!("WS {id}")),
+                        glyph: Some(TileGlyph::Workspace),
+                        badge: press_badge,
+                        accent: None,
+                        footer: has_ws.then(|| DialFooter::Workspaces {
+                            active: ctx.active_workspace,
+                            occupied: ctx.occupied_workspaces.to_vec(),
+                        }),
+                    }
+                }
+                Some(ActionConfig::AgentBucketStep) => DialHint {
+                    title: loc_title,
+                    value: tr.prev_next.to_string(),
+                    glyph: Some(TileGlyph::Refresh),
+                    badge: press_badge,
+                    accent: None,
+                    footer: Some(DialFooter::Hint(format!("5h · 7d · {}", tr.today))),
+                },
+                Some(ActionConfig::Media { command }) if command.eq_ignore_ascii_case("step") => {
+                    if let Some(m) = ctx.media
+                        && m.has_media
+                    {
+                        let title = if m.title.is_empty() {
+                            tr.unknown_track.to_string()
+                        } else {
+                            m.title.clone()
+                        };
+                        let footer = if !m.artist.is_empty() {
+                            m.artist.clone()
+                        } else {
+                            tr.prev_next.to_string()
+                        };
+                        DialHint {
+                            title: loc_title,
+                            value: title,
+                            glyph: Some(TileGlyph::PlayPause),
+                            badge: Some(if m.playing { tr.playing } else { tr.paused }.to_string()),
+                            accent: m.playing.then_some(theme.green),
+                            footer: Some(DialFooter::Hint(footer)),
+                        }
+                    } else {
+                        DialHint {
+                            title: loc_title,
+                            value: tr.prev_next.to_string(),
+                            glyph: Some(TileGlyph::PlayPause),
+                            badge: press_badge,
+                            accent: None,
+                            footer: Some(DialFooter::Hint(tr.no_media.to_string())),
+                        }
+                    }
+                }
+                Some(ActionConfig::Media { command })
+                    if command.eq_ignore_ascii_case("source-step") =>
+                {
+                    let (value, footer) = if let Some(m) = ctx.media
+                        && m.has_media
+                        && !m.source.is_empty()
+                    {
+                        (m.source.clone(), tr.prev_next.to_string())
+                    } else {
+                        (tr.prev_next.to_string(), tr.no_media.to_string())
+                    };
+                    DialHint {
+                        title: loc_title,
+                        value,
+                        glyph: Some(TileGlyph::Source),
+                        badge: press_badge,
+                        accent: None,
+                        footer: Some(DialFooter::Hint(footer)),
+                    }
+                }
+                Some(ActionConfig::FocusTimer { .. }) => DialHint {
+                    title: loc_title,
+                    value: ctx.focus_remaining.to_string(),
+                    glyph: Some(TileGlyph::Focus),
+                    badge: Some(
+                        if ctx.focus_running {
+                            tr.key_pause
+                        } else {
+                            tr.start
+                        }
+                        .to_string(),
+                    ),
+                    accent: ctx.focus_running.then_some(theme.green),
+                    footer: Some(DialFooter::Progress(ctx.focus_progress)),
+                },
+                _ => DialHint {
+                    title: loc_title,
+                    value: tr.ready.to_string(),
+                    glyph: None,
+                    badge: press_badge,
+                    accent: None,
+                    footer: None,
+                },
+            }
+        })
+        .collect()
+}
+
+fn dial_press_badge(press: Option<&ActionConfig>, tr: &Strings) -> Option<String> {
+    match press? {
+        ActionConfig::Mute => Some(tr.key_mute.to_string()),
+        ActionConfig::AgentRefresh { .. } => Some(tr.key_refresh.to_string()),
+        ActionConfig::Media { command } if command.eq_ignore_ascii_case("play-pause") => {
+            Some(tr.key_play.to_string())
+        }
+        ActionConfig::Hyprland { dispatch }
+            if dispatch.to_ascii_lowercase().contains("previous") =>
+        {
+            Some(tr.back.to_string())
+        }
+        ActionConfig::Hyprland { dispatch }
+            if dispatch.to_ascii_lowercase().contains("special") =>
+        {
+            Some(tr.overlay.to_string())
+        }
+        ActionConfig::Exec { command } if command.contains("audio-output") => {
+            Some(format!("{} {}", tr.key_audio, tr.key_out))
+        }
+        ActionConfig::RgbStyle { .. } => Some(tr.key_style.to_string()),
+        ActionConfig::Page { .. } => Some(tr.key_next.to_string()),
+        _ => None,
+    }
+}
+
+fn title_case_ascii(raw: &str) -> String {
+    let mut chars = raw.chars();
+    match chars.next() {
+        Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+        None => String::new(),
     }
 }

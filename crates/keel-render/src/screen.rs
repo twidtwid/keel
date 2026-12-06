@@ -3,20 +3,40 @@ use crate::draw::{
     stroke_rounded,
 };
 use crate::font::{FontFace, FontSet, draw_centered_text, draw_text, measure_text};
+use crate::glyphs::{TileGlyph, draw_tile_glyph};
 use crate::tile::{KeyTileModel, render_key_tile};
 use chrono::Local;
-use keel_core::{DeckSpec, Locale, OmarchyTheme, Rgb, ScreenLayout, threshold_color};
+use keel_core::{DeckSpec, Locale, OmarchyTheme, Rgb, ScreenLayout, ThemeMode, threshold_color};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tiny_skia::{FillRule, FilterQuality, Mask, Pixmap, PixmapPaint, Transform};
+
+/// Contextual functional footer rendered in the lower zone of a Stream Deck+ touchstrip dial card.
+#[derive(Debug, Clone)]
+pub enum DialFooter {
+    /// Continuous 0.0..=1.0 meter bar (Volume, RGB brightness, Focus timer).
+    Progress(f32),
+    /// Discrete page position segments (`active` 0-based index out of `total`).
+    PageDots { active: usize, total: usize },
+    /// Live 6-slot Hyprland workspace indicator strip.
+    Workspaces {
+        active: Option<i32>,
+        occupied: Vec<i32>,
+    },
+    /// Compact contextual text line (live artist name or localized turn/action hint).
+    Hint(String),
+}
 
 #[derive(Debug, Clone)]
 pub struct DialHint {
     pub title: String,
     pub value: String,
+    pub glyph: Option<TileGlyph>,
+    /// Compact header-right chip showing live state or tap/press action (e.g. "1/4", "Mute", "Aurora").
+    pub badge: Option<String>,
     pub accent: Option<Rgb>,
-    /// Optional 0.0..=1.0 progress bar shown cleanly inside Stream Deck+ touchstrip dial columns.
-    pub progress: Option<f32>,
+    /// Optional functional footer shown inside Stream Deck+ touchstrip dial columns.
+    pub footer: Option<DialFooter>,
 }
 
 /// Live system & Omarchy focus state displayed on `ScreenLayout::System` (Galleon 100 SD OLED).
@@ -1477,52 +1497,235 @@ fn render_touchstrip(
     for (i, dial) in model.dials.iter().enumerate() {
         let x = pad + (i as f32) * (col_w + gap);
         let col_accent = dial.accent.unwrap_or(accent);
-        fill_rounded(&mut pm, x, 6.0, col_w, hf - 12.0, 7.0, panel);
-        fill_rounded(&mut pm, x + 14.0, 11.0, col_w - 28.0, 3.5, 1.75, col_accent);
+        let has_override = dial.accent.is_some();
+        let card_bg = if has_override {
+            panel.lerp(col_accent, 0.11)
+        } else {
+            panel
+        };
+        let border = if has_override {
+            col_accent.lerp(panel, 0.25)
+        } else if theme.mode == ThemeMode::Light {
+            theme.muted.lerp(fg, 0.22)
+        } else {
+            theme.muted.lerp(panel, 0.45)
+        };
+        fill_rounded(&mut pm, x, 6.0, col_w, hf - 12.0, 7.0, card_bg);
+        stroke_rounded(&mut pm, (x, 6.0, col_w, hf - 12.0), 7.0, border, 1.25);
+
+        let inner_pad = 12.0;
+        let inner_x = x + inner_pad;
+        let inner_w = col_w - inner_pad * 2.0;
+
+        // 1. Header row: optional right-aligned state/tap badge + left glyph & uppercase title
+        let mut badge_reserved = 0.0;
+        if let Some(badge) = dial.badge.as_deref()
+            && !badge.is_empty()
+        {
+            let max_pill_w = inner_w * 0.48;
+            let mut b_size = 10.5;
+            let mut b_text = badge.to_string();
+            let max_b_text = (max_pill_w - 10.0).max(16.0);
+            let bw = measure_text(&fonts.bold, b_size, &b_text);
+            if bw > max_b_text && bw > 1.0 {
+                b_size = (b_size * max_b_text / bw).max(8.5);
+                if measure_text(&fonts.bold, b_size, &b_text) > max_b_text {
+                    b_text = truncate_text(&fonts.bold, b_size, &b_text, max_b_text);
+                }
+            }
+            let final_bw = measure_text(&fonts.bold, b_size, &b_text);
+            let pill_w = (final_bw + 11.0).min(max_pill_w);
+            let pill_h = 17.0;
+            let pill_x = x + col_w - inner_pad - pill_w;
+            let pill_y = 13.0;
+            let (pill_bg, pill_fg) = if has_override {
+                (col_accent, contrast_on(col_accent))
+            } else {
+                (
+                    track,
+                    if theme.mode == ThemeMode::Light {
+                        fg.lerp(muted, 0.25)
+                    } else {
+                        fg.lerp(muted, 0.30)
+                    },
+                )
+            };
+            fill_rounded(&mut pm, pill_x, pill_y, pill_w, pill_h, 4.0, pill_bg);
+            draw_centered_text(
+                &mut pm,
+                &fonts.bold,
+                b_size,
+                &b_text,
+                pill_x + pill_w * 0.5,
+                pill_y + 12.0,
+                pill_fg,
+            );
+            badge_reserved = pill_w + 6.0;
+        }
+
+        let title_x = if let Some(glyph) = dial.glyph {
+            let glyph_col = if has_override {
+                col_accent
+            } else {
+                fg.lerp(col_accent, 0.50)
+            };
+            draw_tile_glyph(&mut pm, glyph, inner_x + 7.5, 21.5, 14.5, glyph_col);
+            inner_x + 20.0
+        } else {
+            inner_x
+        };
 
         let title_str = dial.title.to_uppercase();
-        let max_w = col_w - 18.0;
-        let mut t_size = 14.5;
-        let tw = measure_text(&fonts.regular, t_size, &title_str);
-        if tw > max_w && tw > 1.0 {
-            t_size = (t_size * max_w / tw).max(10.0);
-        }
-        draw_centered_text(
+        let title_max_w = (inner_w - (title_x - inner_x) - badge_reserved).max(20.0);
+        let mut t_size = 11.5;
+        let tw = measure_text(&fonts.bold, t_size, &title_str);
+        let title_draw = if tw > title_max_w && tw > 1.0 {
+            t_size = (t_size * title_max_w / tw).max(9.0);
+            if measure_text(&fonts.bold, t_size, &title_str) > title_max_w {
+                truncate_text(&fonts.bold, t_size, &title_str, title_max_w)
+            } else {
+                title_str
+            }
+        } else {
+            title_str
+        };
+        draw_text(
             &mut pm,
-            &fonts.regular,
+            &fonts.bold,
             t_size,
-            &title_str,
-            x + col_w * 0.5,
-            37.0,
-            muted,
+            &title_draw,
+            title_x,
+            25.5,
+            if has_override { col_accent } else { muted },
         );
 
-        let val_y = if dial.progress.is_some() { 68.0 } else { 72.0 };
-        let mut v_size = 22.0;
+        // 2. Hero live value (left-aligned to match Omarchy dashboard cards)
+        let val_y = if dial.footer.is_some() { 57.5 } else { 63.0 };
+        let mut v_size = 21.5;
         let vw = measure_text(&fonts.bold, v_size, &dial.value);
-        if vw > max_w && vw > 1.0 {
-            v_size = (v_size * max_w / vw).max(12.0);
-        }
-        draw_centered_text(
+        let val_draw = if vw > inner_w && vw > 1.0 {
+            v_size = (v_size * inner_w / vw).max(15.5);
+            if measure_text(&fonts.bold, v_size, &dial.value) > inner_w {
+                truncate_text(&fonts.bold, v_size, &dial.value, inner_w)
+            } else {
+                dial.value.clone()
+            }
+        } else {
+            dial.value.clone()
+        };
+        let val_color = if dial.accent == Some(theme.red) {
+            col_accent
+        } else {
+            fg
+        };
+        draw_text(
             &mut pm,
             &fonts.bold,
             v_size,
-            &dial.value,
-            x + col_w * 0.5,
+            &val_draw,
+            inner_x,
             val_y,
-            fg,
+            val_color,
         );
 
-        if let Some(frac) = dial.progress {
-            let bar_x = x + 16.0;
-            let bar_w = col_w - 32.0;
-            let bar_y = hf - 19.0;
-            fill_rounded(&mut pm, bar_x, bar_y, bar_w, 5.0, 2.5, track);
-            let f = frac.clamp(0.0, 1.0);
-            if f > 0.01 {
-                let fw = (bar_w * f).max(5.0);
-                fill_rounded(&mut pm, bar_x, bar_y, fw.min(bar_w), 5.0, 2.5, col_accent);
+        // 3. Contextual functional footer (progress meter / page dots / live workspaces / hint)
+        match &dial.footer {
+            Some(DialFooter::Progress(frac)) => {
+                let bar_y = hf - 21.0;
+                let bar_h = 6.0;
+                fill_rounded(&mut pm, inner_x, bar_y, inner_w, bar_h, 3.0, track);
+                let f = frac.clamp(0.0, 1.0);
+                if f > 0.01 {
+                    let fw = (inner_w * f).max(bar_h);
+                    fill_rounded(
+                        &mut pm,
+                        inner_x,
+                        bar_y,
+                        fw.min(inner_w),
+                        bar_h,
+                        3.0,
+                        col_accent,
+                    );
+                }
             }
+            Some(DialFooter::PageDots { active, total }) => {
+                let n = (*total).clamp(1, 8);
+                let dot_gap = 5.0;
+                let seg_w = (inner_w - dot_gap * (n.saturating_sub(1) as f32)) / n as f32;
+                let seg_y = hf - 20.0;
+                let seg_h = 5.0;
+                for idx in 0..n {
+                    let sx = inner_x + (idx as f32) * (seg_w + dot_gap);
+                    let col = if idx == *active { col_accent } else { track };
+                    fill_rounded(&mut pm, sx, seg_y, seg_w, seg_h, 2.5, col);
+                }
+            }
+            Some(DialFooter::Workspaces { active, occupied }) => {
+                let count = 6usize;
+                let ws_gap = 4.0;
+                let pill_w = (inner_w - ws_gap * (count as f32 - 1.0)) / count as f32;
+                let pill_y = hf - 29.0;
+                let pill_h = 16.5;
+                let ws_start = match *active {
+                    Some(a) if a > count as i32 => a - (count as i32) + 1,
+                    _ => 1,
+                };
+                for slot in 0..count {
+                    let ws_id = ws_start + slot as i32;
+                    let px = inner_x + (slot as f32) * (pill_w + ws_gap);
+                    let is_active = *active == Some(ws_id);
+                    let is_occ = occupied.contains(&ws_id);
+                    let pill_bg = if is_active {
+                        col_accent
+                    } else if is_occ {
+                        track
+                    } else {
+                        bg.lerp(card_bg, 0.42)
+                    };
+                    fill_rounded(&mut pm, px, pill_y, pill_w, pill_h, 3.5, pill_bg);
+                    if is_occ && !is_active {
+                        stroke_rounded(
+                            &mut pm,
+                            (px, pill_y, pill_w, pill_h),
+                            3.5,
+                            col_accent.lerp(muted, 0.45),
+                            1.0,
+                        );
+                    }
+                    draw_centered_text(
+                        &mut pm,
+                        &fonts.bold,
+                        10.5,
+                        &ws_id.to_string(),
+                        px + pill_w * 0.5,
+                        pill_y + 12.0,
+                        if is_active {
+                            contrast_on(col_accent)
+                        } else if is_occ {
+                            fg
+                        } else {
+                            muted
+                        },
+                    );
+                }
+            }
+            Some(DialFooter::Hint(text)) if !text.is_empty() => {
+                let hint_draw = truncate_text(&fonts.regular, 11.5, text, inner_w);
+                draw_text(
+                    &mut pm,
+                    &fonts.regular,
+                    11.5,
+                    &hint_draw,
+                    inner_x,
+                    hf - 15.5,
+                    if theme.mode == ThemeMode::Light {
+                        fg.lerp(muted, 0.35)
+                    } else {
+                        muted
+                    },
+                );
+            }
+            _ => {}
         }
     }
 
@@ -1573,8 +1776,14 @@ fn render_agents_touchstrip(
         let col_accent = row.primary_pct.map_or(row.accent, |p| {
             threshold_color(p, row.accent, theme.yellow, theme.red)
         });
-        fill_rounded(&mut pm, x, 4.0, col_w, hf - 8.0, 10.0, panel);
-        fill_rounded(&mut pm, x + 14.0, 9.0, col_w - 28.0, 3.5, 1.75, col_accent);
+        fill_rounded(&mut pm, x, 4.0, col_w, hf - 8.0, 8.0, panel);
+        stroke_rounded(
+            &mut pm,
+            (x, 4.0, col_w, hf - 8.0),
+            8.0,
+            col_accent.lerp(panel, 0.35),
+            1.25,
+        );
 
         draw_centered_text(
             &mut pm,
@@ -1582,7 +1791,7 @@ fn render_agents_touchstrip(
             13.0,
             &row.name.to_uppercase(),
             x + col_w * 0.5,
-            27.0,
+            24.0,
             row.accent,
         );
 
@@ -1631,15 +1840,21 @@ fn render_agents_touchstrip(
     let ctx_col = active_ctx.map_or(accent, |(_, c)| {
         threshold_color(c, theme.green, theme.yellow, theme.red)
     });
-    fill_rounded(&mut pm, x, 4.0, col_w, hf - 8.0, 10.0, panel);
-    fill_rounded(&mut pm, x + 14.0, 9.0, col_w - 28.0, 3.5, 1.75, ctx_col);
+    fill_rounded(&mut pm, x, 4.0, col_w, hf - 8.0, 8.0, panel);
+    stroke_rounded(
+        &mut pm,
+        (x, 4.0, col_w, hf - 8.0),
+        8.0,
+        ctx_col.lerp(panel, 0.35),
+        1.25,
+    );
     draw_centered_text(
         &mut pm,
         &fonts.bold,
         13.0,
         if any_fast { "CTX · FAST" } else { "CONTEXT" },
         x + col_w * 0.5,
-        27.0,
+        24.0,
         ctx_col,
     );
     if let Some((who, pct)) = active_ctx {

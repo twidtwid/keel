@@ -118,6 +118,8 @@ pub fn render_key_tile(
     fill_rounded(&mut pixmap, pad, pad, card_w, card_w, radius, card_bg);
     let border_color = if model.pressed || model.active {
         accent
+    } else if model.accent_override.is_some() {
+        accent.lerp(surface.panel, 0.30)
     } else if theme.mode == ThemeMode::Light {
         theme.muted.lerp(surface.fg, 0.25)
     } else {
@@ -131,36 +133,17 @@ pub fn render_key_tile(
         (sf * 0.016).max(1.25),
     );
 
-    // Accent rule along the top edge of the card
-    let bar_w = sf * 0.34;
-    let bar_h = (sf * 0.026).max(2.0);
-    let bar_x = (sf - bar_w) * 0.5;
-    let bar_y = pad + (sf * 0.055);
-    fill_rounded(
-        &mut pixmap,
-        bar_x,
-        bar_y,
-        bar_w,
-        bar_h,
-        bar_h * 0.5,
-        if model.pressed {
-            contrast_on(accent)
-        } else {
-            accent
-        },
-    );
-
     // Optional SVG icon OR crisp built-in vector glyph in the upper half (always paired with text below)
     let has_sub = model.sublabel.is_some_and(|s| !s.is_empty());
     let mut has_icon = false;
     if let Some(svg_path) = model.icon_svg {
-        let icon_px = (sf * if has_sub { 0.30 } else { 0.35 }).round() as u32;
+        let icon_px = (sf * if has_sub { 0.31 } else { 0.36 }).round() as u32;
         let dst_x = ((sf - icon_px as f32) * 0.5).round() as i32;
-        let dst_y = (sf * if has_sub { 0.17 } else { 0.19 }).round() as i32;
+        let dst_y = (sf * if has_sub { 0.145 } else { 0.165 }).round() as i32;
         has_icon = draw_svg_box(&mut pixmap, svg_path, dst_x, dst_y, icon_px);
     } else if let Some(glyph) = model.glyph {
-        let glyph_sz = sf * if has_sub { 0.26 } else { 0.30 };
-        let glyph_cy = sf * if has_sub { 0.33 } else { 0.37 };
+        let glyph_sz = sf * if has_sub { 0.27 } else { 0.31 };
+        let glyph_cy = sf * if has_sub { 0.30 } else { 0.35 };
         let glyph_col = if model.pressed {
             contrast_on(accent)
         } else if model.active {
@@ -198,14 +181,14 @@ pub fn render_key_tile(
         let line_h = font_size * 1.18;
         let center_y = if has_icon {
             if model.sublabel.is_some_and(|s| !s.is_empty()) {
-                sf * 0.65
+                sf * 0.635
             } else {
-                sf * 0.77
+                sf * 0.75
             }
         } else if model.sublabel.is_some_and(|s| !s.is_empty()) {
-            sf * 0.49
+            sf * 0.45
         } else {
-            sf * 0.55
+            sf * 0.51
         };
 
         if lines.len() == 1 {

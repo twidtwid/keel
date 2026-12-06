@@ -1284,7 +1284,7 @@ fn builtin_deck_config(slug: &str) -> DeckConfig {
                     title: "Space".to_string(),
                     turn: Some(ActionConfig::WorkspaceStep),
                     press: Some(ActionConfig::Hyprland {
-                        dispatch: "togglespecialworkspace".into(),
+                        dispatch: "workspace previous_per_monitor".into(),
                     }),
                 },
                 DialConfig {

@@ -14,7 +14,7 @@ use ipc::{KeyEffect, PulseStyle, Request, Response};
 use keel_core::{
     ActionConfig, AgentStore, Config, Locale, OmarchyTheme, RgbMode, ScreenLayout, ThemeStyle,
 };
-use keel_render::{DialHint, FontSet, ScreenModel, encode_png, render_deck_preview};
+use keel_render::{FontSet, ScreenModel, encode_png, render_deck_preview};
 use keel_streamdeck::ALL_DECKS;
 use notifications::SignalKind;
 use pico_args::Arguments;
@@ -281,7 +281,14 @@ fn handle_preview(mut args: Arguments) -> Result<()> {
         .as_deref()
         .and_then(|c| theme.resolve_color(c).ok());
     let loc_page_name = tr.localize_page(&page.name).to_string();
-    let live_sys = if layout == ScreenLayout::System {
+    let effective_dials = deck_cfg.effective_dials(page_idx);
+    let has_ws_dial = effective_dials
+        .iter()
+        .any(|d| matches!(d.turn.as_ref(), Some(ActionConfig::WorkspaceStep)));
+    let has_media_dial = effective_dials
+        .iter()
+        .any(|d| matches!(d.turn.as_ref(), Some(ActionConfig::Media { .. })));
+    let live_sys = if layout == ScreenLayout::System || has_ws_dial {
         Some(system::fetch_live_preview_system(
             false,
             cfg.rgb.style.name().to_string(),
@@ -289,6 +296,11 @@ fn handle_preview(mut args: Arguments) -> Result<()> {
             25 * 60,
             25 * 60,
         ))
+    } else {
+        None
+    };
+    let live_media = if layout == ScreenLayout::Media || has_media_dial {
+        media::fetch_live_preview_media()
     } else {
         None
     };
@@ -302,6 +314,25 @@ fn handle_preview(mut args: Arguments) -> Result<()> {
         rgb_style: cfg.rgb.style.name().to_string(),
     };
 
+    let dial_ctx = agents_ui::DialLiveContext {
+        page_name: &loc_page_name,
+        page_index: page_idx,
+        page_count: deck_cfg.pages.len().max(1),
+        volume_percent: Some(68),
+        muted: false,
+        rgb_brightness: cfg.rgb.brightness,
+        rgb_style: cfg.rgb.style.name(),
+        active_workspace: live_sys.as_ref().and_then(|s| s.active_workspace),
+        occupied_workspaces: live_sys
+            .as_ref()
+            .map_or(&[], |s| s.occupied_workspaces.as_slice()),
+        media: live_media.as_ref(),
+        focus_remaining: "25:00",
+        focus_progress: 0.0,
+        focus_running: false,
+    };
+    let dials = agents_ui::build_dial_hints(effective_dials, &dial_ctx, locale, &theme);
+
     let screen = ScreenModel {
         layout,
         locale,
@@ -312,46 +343,16 @@ fn handle_preview(mut args: Arguments) -> Result<()> {
         notification: None,
         agents: agents_ui::build_dashboard_rows(&agents, locale, &theme),
         media: if layout == ScreenLayout::Media {
-            media::fetch_live_preview_media()
+            live_media
         } else {
             None
         },
-        system: live_sys,
-        dials: deck_cfg
-            .effective_dials(page_idx)
-            .iter()
-            .map(|d| {
-                let (value, progress) = match d.turn.as_ref() {
-                    Some(ActionConfig::Page { .. }) => (loc_page_name.clone(), None),
-                    Some(ActionConfig::Volume { .. }) => ("68%".to_string(), Some(0.68)),
-                    Some(ActionConfig::RgbBrightness { .. }) => (
-                        format!("{}%", cfg.rgb.brightness),
-                        Some(f32::from(cfg.rgb.brightness) / 100.0),
-                    ),
-                    Some(ActionConfig::WorkspaceStep | ActionConfig::AgentBucketStep) => {
-                        (tr.prev_next.to_string(), None)
-                    }
-                    Some(ActionConfig::Media { command })
-                        if command.eq_ignore_ascii_case("step") =>
-                    {
-                        (tr.prev_next.to_string(), None)
-                    }
-                    Some(ActionConfig::Media { command })
-                        if command.eq_ignore_ascii_case("source-step") =>
-                    {
-                        (tr.prev_next.to_string(), None)
-                    }
-                    Some(ActionConfig::FocusTimer { .. }) => ("25:00".to_string(), Some(0.0)),
-                    _ => (tr.ready.to_string(), None),
-                };
-                DialHint {
-                    title: tr.localize_dial_title(&d.title).to_string(),
-                    value,
-                    accent: None,
-                    progress,
-                }
-            })
-            .collect(),
+        system: if layout == ScreenLayout::System {
+            live_sys
+        } else {
+            None
+        },
+        dials,
     };
 
     let resolved: Vec<agents_ui::ResolvedTile> = (0..spec.key_count() as u8)
