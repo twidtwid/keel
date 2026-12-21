@@ -1,30 +1,60 @@
-mod actions;
 mod agents_ui;
+
+#[cfg(target_os = "linux")]
+mod actions;
+#[cfg(target_os = "linux")]
 mod compositor;
+#[cfg(target_os = "linux")]
 mod daemon;
+#[cfg(target_os = "linux")]
 mod ipc;
+#[cfg(target_os = "linux")]
 mod media;
+#[cfg(target_os = "linux")]
 mod notifications;
+#[cfg(target_os = "linux")]
 mod system;
+#[cfg(target_os = "linux")]
 mod timer;
+#[cfg(target_os = "linux")]
 mod watcher;
 
 use anyhow::{Context, Result, bail};
-use ipc::{KeyEffect, PulseStyle, Request, Response};
-use keel_core::{
-    ActionConfig, AgentStore, Config, Locale, OmarchyTheme, RgbMode, ScreenLayout, ThemeStyle,
-};
+use keel_core::{AgentStore, Config, Locale, OmarchyTheme, ScreenLayout};
 use keel_render::{FontSet, ScreenModel, encode_png, render_deck_preview};
 use keel_streamdeck::ALL_DECKS;
-use notifications::SignalKind;
 use pico_args::Arguments;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::Duration;
 
+#[cfg(target_os = "linux")]
+use {
+    ipc::{KeyEffect, PulseStyle, Request, Response},
+    keel_core::{ActionConfig, RgbMode, ThemeStyle},
+    notifications::SignalKind,
+    std::io::{BufRead, BufReader, Write},
+    std::os::unix::net::UnixStream,
+    std::path::Path,
+    std::time::Duration,
+};
+
+#[cfg(not(target_os = "linux"))]
+const HELP: &str = "\
+keel — offline tools for Omarchy configurations and Stream Deck previews
+
+USAGE:
+  keel check [--config PATH] [--json]
+  keel preview --device <SLUG> [--page NAME] [--locale en|fr|de|ja] [--theme PATH] --out <PNG> [--config PATH]
+  keel --version | --help
+
+DEVICE SLUGS:
+  galleon-100-sd | stream-deck-plus | stream-deck-mini
+
+The daemon and device controls require Linux.
+";
+
+#[cfg(target_os = "linux")]
 const HELP: &str = "\
 keel — unified Corsair RGB & Stream Deck daemon for Linux / Omarchy
 
@@ -86,19 +116,12 @@ fn run() -> Result<()> {
     }
 
     let json_out = args.contains("--json");
+    #[cfg(target_os = "linux")]
     let socket: PathBuf = args
         .opt_value_from_str("--socket")?
         .unwrap_or_else(Config::default_socket_path);
 
     match cmd.as_str() {
-        "daemon" => {
-            let config: PathBuf = args
-                .opt_value_from_str("--config")?
-                .unwrap_or_else(Config::default_config_path);
-            let exclude: Vec<String> = args.values_from_str("--exclude")?;
-            reject_extra(args)?;
-            daemon::Daemon::run(config, socket, exclude)
-        }
         "check" => {
             let config_path: PathBuf = args
                 .opt_value_from_str("--config")?
@@ -144,6 +167,24 @@ fn run() -> Result<()> {
             Ok(())
         }
         "preview" => handle_preview(args),
+        #[cfg(target_os = "linux")]
+        _ => run_linux(&cmd, args, socket, json_out),
+        #[cfg(not(target_os = "linux"))]
+        _ => bail!("unsupported command '{cmd}' (this build supports check and preview only)"),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn run_linux(cmd: &str, mut args: Arguments, socket: PathBuf, json_out: bool) -> Result<()> {
+    match cmd {
+        "daemon" => {
+            let config: PathBuf = args
+                .opt_value_from_str("--config")?
+                .unwrap_or_else(Config::default_config_path);
+            let exclude: Vec<String> = args.values_from_str("--exclude")?;
+            reject_extra(args)?;
+            daemon::Daemon::run(config, socket, exclude)
+        }
         "status" => {
             reject_extra(args)?;
             let resp = send_ipc(&socket, &Request::Status)?;
@@ -187,6 +228,7 @@ fn run() -> Result<()> {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn handle_signal(mut args: Arguments, socket: &Path, json_out: bool) -> Result<()> {
     let device: Option<String> = args.opt_value_from_str("--device")?;
     let duration_secs: f32 = args.opt_value_from_str("--duration")?.unwrap_or(4.0);
@@ -219,6 +261,7 @@ fn handle_signal(mut args: Arguments, socket: &Path, json_out: bool) -> Result<(
     print_response(&resp, json_out)
 }
 
+#[cfg(target_os = "linux")]
 fn handle_timer(mut args: Arguments, socket: &Path, json_out: bool) -> Result<()> {
     let minutes: Option<u16> = args.opt_value_from_str("--minutes")?;
     let action: String = args
@@ -282,28 +325,35 @@ fn handle_preview(mut args: Arguments) -> Result<()> {
         .and_then(|c| theme.resolve_color(c).ok());
     let loc_page_name = tr.localize_page(&page.name).to_string();
     let effective_dials = deck_cfg.effective_dials(page_idx);
-    let has_ws_dial = effective_dials
-        .iter()
-        .any(|d| matches!(d.turn.as_ref(), Some(ActionConfig::WorkspaceStep)));
-    let has_media_dial = effective_dials
-        .iter()
-        .any(|d| matches!(d.turn.as_ref(), Some(ActionConfig::Media { .. })));
-    let live_sys = if layout == ScreenLayout::System || has_ws_dial {
-        Some(system::fetch_live_preview_system(
-            false,
-            cfg.rgb.style.name().to_string(),
-            false,
-            25 * 60,
-            25 * 60,
-        ))
-    } else {
-        None
+    #[cfg(target_os = "linux")]
+    let (live_sys, live_media) = {
+        let has_ws_dial = effective_dials
+            .iter()
+            .any(|d| matches!(d.turn.as_ref(), Some(ActionConfig::WorkspaceStep)));
+        let has_media_dial = effective_dials
+            .iter()
+            .any(|d| matches!(d.turn.as_ref(), Some(ActionConfig::Media { .. })));
+        let live_sys = if layout == ScreenLayout::System || has_ws_dial {
+            Some(system::fetch_live_preview_system(
+                false,
+                cfg.rgb.style.name().to_string(),
+                false,
+                25 * 60,
+                25 * 60,
+            ))
+        } else {
+            None
+        };
+        let live_media = if layout == ScreenLayout::Media || has_media_dial {
+            media::fetch_live_preview_media()
+        } else {
+            None
+        };
+
+        (live_sys, live_media)
     };
-    let live_media = if layout == ScreenLayout::Media || has_media_dial {
-        media::fetch_live_preview_media()
-    } else {
-        None
-    };
+    #[cfg(not(target_os = "linux"))]
+    let (live_sys, live_media) = (None::<keel_render::SystemHudModel>, None);
 
     let live_tile = agents_ui::TileLiveState {
         muted: false,
@@ -377,6 +427,7 @@ fn handle_preview(mut args: Arguments) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 fn handle_screen(mut args: Arguments, socket: &Path, json_out: bool) -> Result<()> {
     let Some(sub) = args.subcommand()? else {
         bail!("expected screen subcommand: notify");
@@ -405,6 +456,7 @@ fn handle_screen(mut args: Arguments, socket: &Path, json_out: bool) -> Result<(
     }
 }
 
+#[cfg(target_os = "linux")]
 fn handle_rgb(mut args: Arguments, socket: &Path, json_out: bool) -> Result<()> {
     let Some(sub) = args.subcommand()? else {
         bail!("expected rgb subcommand: set | style | brightness | pulse | key | clear");
@@ -540,6 +592,7 @@ fn handle_rgb(mut args: Arguments, socket: &Path, json_out: bool) -> Result<()> 
     print_response(&resp, json_out)
 }
 
+#[cfg(target_os = "linux")]
 fn send_ipc(socket: &Path, req: &Request) -> Result<Response> {
     let mut stream = UnixStream::connect(socket).with_context(|| {
         format!(
@@ -561,6 +614,7 @@ fn send_ipc(socket: &Path, req: &Request) -> Result<Response> {
     Ok(resp)
 }
 
+#[cfg(target_os = "linux")]
 fn print_response(resp: &Response, json_out: bool) -> Result<()> {
     if json_out {
         println!("{}", serde_json::to_string_pretty(resp)?);
@@ -616,6 +670,7 @@ fn print_response(resp: &Response, json_out: bool) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 fn parse_style(s: &str) -> Result<ThemeStyle> {
     ThemeStyle::parse(s).ok_or_else(|| {
         anyhow::anyhow!(
@@ -624,6 +679,7 @@ fn parse_style(s: &str) -> Result<ThemeStyle> {
     })
 }
 
+#[cfg(target_os = "linux")]
 fn parse_pulse_style(s: &str) -> Result<PulseStyle> {
     match s.to_ascii_lowercase().as_str() {
         "ripple" | "shockwave" => Ok(PulseStyle::Ripple),
@@ -634,6 +690,7 @@ fn parse_pulse_style(s: &str) -> Result<PulseStyle> {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn parse_effect(s: &str) -> Result<KeyEffect> {
     match s.to_ascii_lowercase().as_str() {
         "steady" => Ok(KeyEffect::Steady),

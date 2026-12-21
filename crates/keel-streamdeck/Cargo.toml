@@ -10,4 +10,6 @@ description = "Hardware-agnostic Stream Deck Gen1/Gen2 hidraw driver and protoco
 [dependencies]
 anyhow.workspace = true
 keel-core.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true

@@ -10,4 +10,6 @@ description = "Pure-Rust USB HID LampArray (Usage Page 0x59) parser and Linux us
 [dependencies]
 anyhow.workspace = true
 keel-core.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true

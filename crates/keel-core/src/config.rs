@@ -1485,6 +1485,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn example_config_loads_and_validates() {
+        let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config.example.toml");
+        let cfg = Config::load(&example).unwrap();
+        assert_eq!(cfg.rgb.brightness, 85);
+        assert_eq!(cfg.agents.low_threshold, 20);
+    }
+
+    #[test]
     fn default_config_is_theme_sync_and_valid() {
         let cfg = Config::default();
         assert_eq!(cfg.rgb.mode, RgbMode::Theme);

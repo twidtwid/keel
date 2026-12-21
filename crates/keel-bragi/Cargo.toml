@@ -9,6 +9,8 @@ description = "Clean-room Corsair Bragi v1.5 volatile RGB driver and 2D keymap f
 
 [dependencies]
 anyhow.workspace = true
-getrandom.workspace = true
 keel-core.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+getrandom.workspace = true
 nix.workspace = true

@@ -148,22 +148,9 @@ pub fn draw_svg_box(
     let Ok(svg_data) = std::fs::read(svg_path) else {
         return false;
     };
-    let Ok(tree) = resvg::usvg::Tree::from_data(&svg_data, &resvg::usvg::Options::default()) else {
+    let Some(icon_pm) = render_svg(&svg_data, box_px) else {
         return false;
     };
-    let Some(mut icon_pm) = Pixmap::new(box_px, box_px) else {
-        return false;
-    };
-    let tree_size = tree.size();
-    let scale = (box_px as f32 / tree_size.width().max(1.0))
-        .min(box_px as f32 / tree_size.height().max(1.0));
-    let tx = (box_px as f32 - tree_size.width() * scale) * 0.5;
-    let ty = (box_px as f32 - tree_size.height() * scale) * 0.5;
-    resvg::render(
-        &tree,
-        Transform::from_scale(scale, scale).post_translate(tx, ty),
-        &mut icon_pm.as_mut(),
-    );
     pm.draw_pixmap(
         dst_x,
         dst_y,
@@ -175,9 +162,37 @@ pub fn draw_svg_box(
     true
 }
 
+fn render_svg(data: &[u8], box_px: u32) -> Option<Pixmap> {
+    let tree = resvg::usvg::Tree::from_data(data, &resvg::usvg::Options::default()).ok()?;
+    let mut icon_pm = Pixmap::new(box_px, box_px)?;
+    let tree_size = tree.size();
+    let scale = (box_px as f32 / tree_size.width().max(1.0))
+        .min(box_px as f32 / tree_size.height().max(1.0));
+    let tx = (box_px as f32 - tree_size.width() * scale) * 0.5;
+    let ty = (box_px as f32 - tree_size.height() * scale) * 0.5;
+    resvg::render(
+        &tree,
+        Transform::from_scale(scale, scale).post_translate(tx, ty),
+        &mut icon_pm.as_mut(),
+    );
+    Some(icon_pm)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn svg_icon_keeps_its_aspect_ratio_and_is_centered() {
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="2">
+            <rect width="4" height="2" fill="red"/>
+        </svg>"#;
+        let icon = render_svg(svg, 8).unwrap();
+        assert_eq!(icon.pixel(4, 1).unwrap().alpha(), 0);
+        assert_eq!(icon.pixel(0, 2).unwrap().red(), 255);
+        assert_eq!(icon.pixel(7, 5).unwrap().red(), 255);
+        assert_eq!(icon.pixel(4, 6).unwrap().alpha(), 0);
+    }
 
     #[test]
     fn rounded_rect_guards_non_positive_dimensions() {
