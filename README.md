@@ -8,7 +8,7 @@
 
 A lightweight, event-driven Rust daemon and CLI for **Corsair Bragi RGB keyboards**, **USB HID LampArray peripherals**, and **Stream Deck–class devices** built specifically for [Omarchy](https://omarchy.org/) (`x86_64` and `aarch64`).
 
-Single stripped binary (~2.5 MB), zero C/Qt/libusb runtime dependencies, ~0% idle CPU via `poll`/`inotify`/`signalfd`, and strictly volatile RGB control.
+Keel ships as a single binary without Qt or libusb. The Linux daemon sleeps between events and keeps RGB changes in volatile memory.
 
 > **Disclaimer:** Unofficial open-source hobby project. Not affiliated with or endorsed by Corsair, Elgato, or Omarchy. All protocol implementations are clean-room MIT Rust, strictly volatile (never writing to keyboard flash or onboard profiles), and provided as-is.
 
@@ -59,6 +59,24 @@ Generated directly by `keel preview` using Keel's built-in pure-Rust vector rend
   </tr>
 </table>
 
+## Prebuilt binaries
+
+Download the archive for your system and `SHA256SUMS` from [Releases](https://github.com/twidtwid/keel/releases).
+
+| System | Archive suffix | Commands |
+| --- | --- | --- |
+| Linux on Omarchy | `x86_64-unknown-linux-gnu` or `aarch64-unknown-linux-gnu` | Full CLI and hardware daemon |
+| macOS | `aarch64-apple-darwin` (Apple silicon) or `x86_64-apple-darwin` (Intel) | `check` and offline `preview` |
+
+Run `sha256sum keel-*.tar.gz` on Linux or `shasum -a 256 keel-*.tar.gz` on macOS. Compare the result with the matching entry in `SHA256SUMS`. Extract the archive and try these commands inside its directory. No device is required.
+
+```bash
+./keel check --config config.example.toml
+./keel preview --config config.example.toml --device stream-deck-mini --out mini.png
+```
+
+On Omarchy, run `install -Dm755 keel ~/.local/bin/keel` and continue with the [device and service setup](#install-udev-rules-uinput-and-systemd-user-service). The Linux archive includes the `packaging/` files.
+
 ## Installation (Omarchy)
 
 ### Install with an AI agent (fastest)
@@ -74,7 +92,7 @@ Install and configure https://github.com/twidtwid/keel on my Omarchy desktop. Fo
 ```bash
 git clone https://github.com/twidtwid/keel.git
 cd keel
-cargo build --release
+cargo build --release --locked
 install -Dm755 target/release/keel ~/.local/bin/keel
 ```
 
@@ -174,8 +192,9 @@ o.rebind("PRINT", "Pulse keyboard green", "~/.local/bin/keel rgb pulse green")
 
 ```bash
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+cargo build --release --locked
 ```
 
 ## License
