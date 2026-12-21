@@ -383,6 +383,7 @@ pub fn build_dashboard_rows(
 }
 
 /// Format a crisp toast summary when tapping an `AgentUsage` key.
+#[cfg(target_os = "linux")]
 #[must_use]
 pub fn format_usage_toast(snap: &AgentSnapshot, bucket_index: usize) -> (String, String) {
     if snap.buckets.is_empty() {
@@ -413,6 +414,7 @@ pub fn format_usage_toast(snap: &AgentSnapshot, bucket_index: usize) -> (String,
 }
 
 /// Format a crisp toast summary when tapping an `AgentContext` key.
+#[cfg(target_os = "linux")]
 #[must_use]
 pub fn format_context_toast(snap: &AgentSnapshot) -> (String, String) {
     match &snap.context {

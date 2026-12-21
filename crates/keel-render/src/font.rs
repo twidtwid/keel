@@ -4,7 +4,7 @@ use std::fs;
 use std::path::Path;
 use std::sync::OnceLock;
 
-/// A Latin/symbol font face paired with lazy Noto CJK JP fallback so Japanese UI copy
+/// A Latin/symbol font face paired with lazy CJK fallback so Japanese UI copy
 /// and CJK media titles render cleanly without paying 19 MB load cost when unused.
 pub struct FontFace {
     primary: Font,
@@ -43,28 +43,40 @@ pub struct FontSet {
 }
 
 const BOLD_CANDIDATES: &[&str] = &[
+    #[cfg(target_os = "macos")]
+    "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
     "/usr/share/fonts/noto/NotoSans-Bold.ttf",
     "/usr/share/fonts/noto/NotoSans-SemiBold.ttf",
     "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
     "/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Bold.ttf",
     "/usr/share/fonts/Adwaita/AdwaitaSans-Bold.ttf",
 ];
 
 const REGULAR_CANDIDATES: &[&str] = &[
+    #[cfg(target_os = "macos")]
+    "/System/Library/Fonts/Supplemental/Arial.ttf",
+    #[cfg(target_os = "macos")]
+    "/System/Library/Fonts/Helvetica.ttc",
     "/usr/share/fonts/noto/NotoSans-Medium.ttf",
     "/usr/share/fonts/noto/NotoSans-Regular.ttf",
     "/usr/share/fonts/TTF/DejaVuSans.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
     "/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Regular.ttf",
     "/usr/share/fonts/Adwaita/AdwaitaSans-Regular.ttf",
 ];
 
 const CJK_BOLD_CANDIDATES: &[&str] = &[
+    #[cfg(target_os = "macos")]
+    "/System/Library/Fonts/ヒラギノ角ゴシック W6.ttc",
     "/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc",
     "/usr/share/fonts/noto-cjk/NotoSansCJK-Medium.ttc",
     "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
 ];
 
 const CJK_REGULAR_CANDIDATES: &[&str] = &[
+    #[cfg(target_os = "macos")]
+    "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc",
     "/usr/share/fonts/noto-cjk/NotoSansCJK-Medium.ttc",
     "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
 ];
@@ -79,7 +91,7 @@ impl FontSet {
             (Some(r), None) => (r, None),
             (None, Some(b)) => (b, None),
             (None, None) => {
-                anyhow::bail!("no system TTF/OTF font found in /usr/share/fonts");
+                anyhow::bail!("no supported system font found");
             }
         };
 

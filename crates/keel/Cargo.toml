@@ -16,17 +16,19 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
+keel-core.workspace = true
+keel-render.workspace = true
+keel-streamdeck.workspace = true
+pico-args.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
 chrono.workspace = true
 evdev.workspace = true
 keel-bragi.workspace = true
-keel-core.workspace = true
 keel-lamparray.workspace = true
-keel-render.workspace = true
-keel-streamdeck.workspace = true
 nix.workspace = true
-pico-args.workspace = true
 serde.workspace = true
-serde_json.workspace = true
 
-[dev-dependencies]
+[target.'cfg(target_os = "linux")'.dev-dependencies]
 tempfile.workspace = true
