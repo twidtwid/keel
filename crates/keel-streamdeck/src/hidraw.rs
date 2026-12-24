@@ -6,10 +6,11 @@ use crate::protocol::{
 use crate::spec::find_spec;
 use anyhow::{Context, Result, bail};
 use keel_core::{DeckDevice, DeckEvent, DeckSpec, ImageEncoding};
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 const fn hidiocsfeature(len: usize) -> libc::Ioctl {
@@ -19,6 +20,7 @@ const fn hidiocsfeature(len: usize) -> libc::Ioctl {
 pub struct HidrawDeckDevice {
     spec: &'static DeckSpec,
     serial: Option<String>,
+    path: PathBuf,
     file: File,
     tracker: InputTracker,
 }
@@ -29,6 +31,15 @@ pub struct HidrawDeckDevice {
 /// Pass `exclude_slugs` to skip specific device models (e.g. while testing alongside
 /// another daemon).
 pub fn discover(exclude_slugs: &[String]) -> Vec<HidrawDeckDevice> {
+    discover_excluding(exclude_slugs, &HashSet::new())
+}
+
+/// Discover connected Stream Deck–class devices, skipping any device node path
+/// already present in `skip_paths` before opening it.
+pub fn discover_excluding(
+    exclude_slugs: &[String],
+    skip_paths: &HashSet<PathBuf>,
+) -> Vec<HidrawDeckDevice> {
     let mut found = Vec::new();
     let Ok(entries) = fs::read_dir("/sys/class/hidraw") else {
         return found;
@@ -41,6 +52,10 @@ pub fn discover(exclude_slugs: &[String]) -> Vec<HidrawDeckDevice> {
     names.sort();
 
     for name in names {
+        let dev_path = PathBuf::from("/dev").join(&name);
+        if skip_paths.contains(&dev_path) {
+            continue;
+        }
         let sys = Path::new("/sys/class/hidraw").join(&name).join("device");
         let Ok(uevent) = fs::read_to_string(sys.join("uevent")) else {
             continue;
@@ -62,7 +77,6 @@ pub fn discover(exclude_slugs: &[String]) -> Vec<HidrawDeckDevice> {
         }
 
         let serial = uevent_field(&uevent, "HID_UNIQ").filter(|s| !s.is_empty());
-        let dev_path = PathBuf::from("/dev").join(&name);
         match HidrawDeckDevice::open(spec, dev_path, serial) {
             Ok(dev) => found.push(dev),
             Err(err) => {
@@ -95,9 +109,27 @@ impl HidrawDeckDevice {
         Ok(Self {
             spec,
             serial,
+            path,
             file,
             tracker: InputTracker::new(spec),
         })
+    }
+
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Returns `true` if the backing `/dev/hidraw*` node was removed or replaced by a new inode.
+    #[must_use]
+    pub fn is_node_stale(&self) -> bool {
+        let Ok(open_meta) = self.file.metadata() else {
+            return true;
+        };
+        let Ok(path_meta) = fs::metadata(&self.path) else {
+            return true;
+        };
+        open_meta.dev() != path_meta.dev() || open_meta.ino() != path_meta.ino()
     }
 
     /// Reset the deck back to its standby logo (useful on clean shutdown).

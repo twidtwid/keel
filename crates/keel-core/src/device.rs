@@ -2,6 +2,7 @@ use crate::Rgb;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::os::fd::RawFd;
+use std::path::Path;
 use std::time::Instant;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -98,6 +99,18 @@ pub trait RgbDevice {
     /// Transition `Yielded { until } -> Onboard` once `now >= until`. Returns `true` when
     /// a yield backoff expired so the daemon can re-sync this device independently.
     fn poll_yield_expired(&mut self, _now: Instant) -> bool {
+        false
+    }
+
+    /// Optional OS device node path (e.g. `/dev/hidraw11` or `/dev/bus/usb/001/013`)
+    /// used by hotplug discovery to skip already-open devices.
+    fn device_path(&self) -> Option<&Path> {
+        None
+    }
+
+    /// Returns `true` if the backing device node was removed or replaced by a new inode
+    /// (e.g. unplugged and replugged while idle in onboard/unclaimed mode).
+    fn is_node_stale(&self) -> bool {
         false
     }
 }

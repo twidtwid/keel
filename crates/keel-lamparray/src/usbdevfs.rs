@@ -5,8 +5,10 @@ use crate::protocol::{
 };
 use anyhow::{Context, Result, bail};
 use keel_core::{DeviceId, HostControlState, Rgb, RgbDevice, RgbKind, RgbSpec};
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 #[repr(C)]
@@ -101,12 +103,19 @@ fn is_usb_disconnect_err(err: &anyhow::Error) -> bool {
 pub struct UsbLampArrayDevice {
     spec: RgbSpec,
     interface: u32,
+    path: PathBuf,
     file: File,
     ids: LampArrayReportIds,
     state: LampArrayState,
 }
 
 pub fn discover() -> Vec<UsbLampArrayDevice> {
+    discover_excluding(&HashSet::new())
+}
+
+/// Discover connected HID LampArray devices, skipping any `/dev/bus/usb/...` path
+/// already present in `skip_paths` before opening it.
+pub fn discover_excluding(skip_paths: &HashSet<PathBuf>) -> Vec<UsbLampArrayDevice> {
     let mut found = Vec::new();
     let Ok(entries) = fs::read_dir("/sys/bus/usb/devices") else {
         return found;
@@ -139,6 +148,9 @@ pub fn discover() -> Vec<UsbLampArrayDevice> {
             .filter(|t| t.vid == vid && t.pid == pid)
         {
             let usb_path = PathBuf::from(format!("/dev/bus/usb/{bus:03}/{devnum:03}"));
+            if skip_paths.contains(&usb_path) {
+                continue;
+            }
             match UsbLampArrayDevice::open(target, &usb_path) {
                 Ok(dev) => found.push(dev),
                 Err(err) => {
@@ -210,6 +222,7 @@ impl UsbLampArrayDevice {
                 volatile_only: true,
             },
             interface: iface,
+            path: usb_path.to_path_buf(),
             file,
             ids,
             state: LampArrayState::Unclaimed,
@@ -326,6 +339,20 @@ impl RgbDevice for UsbLampArrayDevice {
             self.state = LampArrayState::Unclaimed;
         }
         res
+    }
+
+    fn device_path(&self) -> Option<&Path> {
+        Some(&self.path)
+    }
+
+    fn is_node_stale(&self) -> bool {
+        let Ok(open_meta) = self.file.metadata() else {
+            return true;
+        };
+        let Ok(path_meta) = fs::metadata(&self.path) else {
+            return true;
+        };
+        open_meta.dev() != path_meta.dev() || open_meta.ino() != path_meta.ino()
     }
 }
 

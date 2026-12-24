@@ -223,6 +223,126 @@ impl AgentWatcher {
     }
 }
 
+/// Event-driven Linux `inotify` watcher for USB/HID device hotplug (`/dev/hidraw*` and
+/// `/dev/bus/usb/*/*`), including `IN_ATTRIB` so devices are re-checked once `systemd-udevd`
+/// finishes applying `TAG+="uaccess"` ACLs (zero busy polling).
+pub struct DeviceWatcher {
+    inotify: Inotify,
+    dev_root: PathBuf,
+    usb_root: PathBuf,
+    dev_wd: Option<WatchDescriptor>,
+    usb_root_wd: Option<WatchDescriptor>,
+    usb_bus_wds: Vec<WatchDescriptor>,
+}
+
+impl DeviceWatcher {
+    pub fn new() -> Result<Self> {
+        Self::with_roots(PathBuf::from("/dev"), PathBuf::from("/dev/bus/usb"))
+    }
+
+    pub fn with_roots(dev_root: PathBuf, usb_root: PathBuf) -> Result<Self> {
+        let inotify = Inotify::init(InitFlags::IN_NONBLOCK | InitFlags::IN_CLOEXEC)
+            .context("failed to initialize device hotplug inotify")?;
+        let mut w = Self {
+            inotify,
+            dev_root,
+            usb_root,
+            dev_wd: None,
+            usb_root_wd: None,
+            usb_bus_wds: Vec::new(),
+        };
+        w.arm_all();
+        Ok(w)
+    }
+
+    pub fn as_fd(&self) -> BorrowedFd<'_> {
+        self.inotify.as_fd()
+    }
+
+    pub fn arm_all(&mut self) {
+        if let Some(wd) = self.dev_wd.take() {
+            let _ = self.inotify.rm_watch(wd);
+        }
+        if let Some(wd) = self.usb_root_wd.take() {
+            let _ = self.inotify.rm_watch(wd);
+        }
+        for wd in self.usb_bus_wds.drain(..) {
+            let _ = self.inotify.rm_watch(wd);
+        }
+
+        let flags = AddWatchFlags::IN_CREATE | AddWatchFlags::IN_ATTRIB | AddWatchFlags::IN_DELETE;
+
+        if self.dev_root.is_dir()
+            && let Ok(wd) = self.inotify.add_watch(&self.dev_root, flags)
+        {
+            self.dev_wd = Some(wd);
+        }
+
+        if self.usb_root.is_dir() {
+            if let Ok(wd) = self.inotify.add_watch(&self.usb_root, flags) {
+                self.usb_root_wd = Some(wd);
+            }
+            if let Ok(entries) = std::fs::read_dir(&self.usb_root) {
+                let mut buses: Vec<PathBuf> = entries
+                    .filter_map(|e| e.ok())
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        p.is_dir()
+                            && p.file_name()
+                                .and_then(|n| n.to_str())
+                                .is_some_and(is_ascii_digits)
+                    })
+                    .collect();
+                buses.sort();
+                for bus_dir in buses {
+                    if let Ok(wd) = self.inotify.add_watch(&bus_dir, flags) {
+                        self.usb_bus_wds.push(wd);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Drain pending hotplug inotify events. Returns `true` only when a `hidraw*` node
+    /// or USB bus/device node was created, deleted, or had its attributes/ACLs updated.
+    pub fn drain_events(&mut self) -> bool {
+        let mut relevant = false;
+        let mut saw_bus_change = false;
+
+        while let Ok(events) = self.inotify.read_events() {
+            if events.is_empty() {
+                break;
+            }
+            for ev in events {
+                let Some(name) = ev.name.as_ref().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if self.dev_wd == Some(ev.wd) {
+                    if name.starts_with("hidraw") {
+                        relevant = true;
+                    }
+                } else if self.usb_root_wd == Some(ev.wd) {
+                    if is_ascii_digits(name) {
+                        relevant = true;
+                        saw_bus_change = true;
+                    }
+                } else if self.usb_bus_wds.contains(&ev.wd) && is_ascii_digits(name) {
+                    relevant = true;
+                }
+            }
+        }
+
+        if saw_bus_change {
+            self.arm_all();
+        }
+        relevant
+    }
+}
+
+fn is_ascii_digits(name: &str) -> bool {
+    !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -254,6 +374,45 @@ mod tests {
 
         // Subsequent in-place write on the new `colors.toml` still fires after re-arm
         fs::write(&colors, "accent = \"#0db9d7\"\n").unwrap();
+        assert!(watcher.drain_events());
+    }
+
+    #[test]
+    fn device_watcher_filters_unrelated_nodes_and_tracks_hidraw_and_usb_hotplug() {
+        let tmp = TempDir::new().unwrap();
+        let dev_dir = tmp.path().join("dev");
+        let usb_dir = dev_dir.join("bus").join("usb");
+        fs::create_dir_all(&usb_dir).unwrap();
+
+        let mut watcher = DeviceWatcher::with_roots(dev_dir.clone(), usb_dir.clone()).unwrap();
+
+        // Unrelated /dev nodes must not trigger device rescans
+        fs::write(dev_dir.join("tty0"), "").unwrap();
+        fs::write(dev_dir.join("null"), "").unwrap();
+        assert!(!watcher.drain_events());
+
+        // hidraw creation and chmod/ACL (IN_ATTRIB) must fire
+        let hidraw = dev_dir.join("hidraw10");
+        fs::write(&hidraw, "").unwrap();
+        assert!(watcher.drain_events());
+
+        let mut perms = fs::metadata(&hidraw).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o660);
+        fs::set_permissions(&hidraw, perms).unwrap();
+        assert!(watcher.drain_events());
+
+        // New USB bus directory (e.g. Thunderbolt xHCI appearing after boot) must fire & auto-arm
+        let bus1 = usb_dir.join("001");
+        fs::create_dir(&bus1).unwrap();
+        assert!(watcher.drain_events());
+
+        // Subsequent USB device node inside the newly armed bus directory must fire
+        let usb_dev = bus1.join("013");
+        fs::write(&usb_dev, "").unwrap();
+        assert!(watcher.drain_events());
+
+        // Deletion must fire so stale onboard devices can be detached cleanly
+        fs::remove_file(&hidraw).unwrap();
         assert!(watcher.drain_events());
     }
 }

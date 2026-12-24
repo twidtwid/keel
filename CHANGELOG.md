@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Added
+- Zero-poll Linux `inotify` USB/HID hotplug discovery (`DeviceWatcher` on `/dev/hidraw*` and `/dev/bus/usb/*/*`, including `IN_ATTRIB` for delayed `udev` `uaccess` ACLs and lazy font loading) so Stream Decks and RGB devices attach automatically after delayed Thunderbolt/USB boot enumeration or docking/replugging without restarting `keel.service`.
 - Full internationalization (`[i18n]`, `en` / `fr` / `de` / `ja`) watching Omarchy's `~/.config/omarchy/language` live via `inotify`, with lazy `Noto Sans CJK JP` font fallback for Japanese UI & media titles and `keel locale` / `keel preview --locale`.
 - Reactive Omarchy desktop notification bridge (`[notifications]`) watching `~/.local/state/omarchy/notifications/{live.json,quiet.json}` via `inotify` for critical red heartbeat pulses and sticky/attention yellow sweep pulses (respecting Do Not Disturb), plus agent-friendly semantic CLI commands (`keel signal`, `keel agents`, `keel media`, `keel timer`, `keel rgb style`).
 - Built-in **System & Focus HUD** (`screen = "system"` on Galleon 100 SD) showing live Hyprland workspaces, CPU/temp, Memory, Pomodoro Focus Timer, Night Light, DND, and RGB Style, paired with crisp built-in vector glyphs always labeled with localized text.

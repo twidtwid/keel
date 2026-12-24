@@ -9,9 +9,11 @@ use crate::protocol::{
 use anyhow::{Context, Result, bail};
 use keel_core::{DeviceId, HostControlState, Rgb, RgbDevice, RgbKind, RgbSpec};
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::fd::{AsFd, AsRawFd, RawFd};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -48,6 +50,12 @@ pub struct HidrawBragiDevice {
 
 /// Discover all connected Corsair Bragi keyboards matching `PROFILES`.
 pub fn discover() -> Vec<HidrawBragiDevice> {
+    discover_excluding(&HashSet::new())
+}
+
+/// Discover connected Corsair Bragi keyboards matching `PROFILES`, skipping any
+/// device node path already in `skip_paths` before opening it.
+pub fn discover_excluding(skip_paths: &HashSet<PathBuf>) -> Vec<HidrawBragiDevice> {
     let mut found = Vec::new();
     let Ok(entries) = fs::read_dir("/sys/class/hidraw") else {
         return found;
@@ -60,6 +68,10 @@ pub fn discover() -> Vec<HidrawBragiDevice> {
     names.sort();
 
     for name in names {
+        let dev_path = PathBuf::from("/dev").join(&name);
+        if skip_paths.contains(&dev_path) {
+            continue;
+        }
         let sys = Path::new("/sys/class/hidraw").join(&name).join("device");
         let Ok(uevent) = fs::read_to_string(sys.join("uevent")) else {
             continue;
@@ -76,7 +88,6 @@ pub fn discover() -> Vec<HidrawBragiDevice> {
         if !desc.starts_with(profile.vendor_desc_prefix) {
             continue;
         }
-        let dev_path = PathBuf::from("/dev").join(&name);
         match HidrawBragiDevice::open(profile, dev_path) {
             Ok(dev) => found.push(dev),
             Err(err) => {
@@ -309,6 +320,20 @@ impl RgbDevice for HidrawBragiDevice {
             return true;
         }
         false
+    }
+
+    fn device_path(&self) -> Option<&Path> {
+        Some(&self.path)
+    }
+
+    fn is_node_stale(&self) -> bool {
+        let Ok(open_meta) = self.file.metadata() else {
+            return true;
+        };
+        let Ok(path_meta) = fs::metadata(&self.path) else {
+            return true;
+        };
+        open_meta.dev() != path_meta.dev() || open_meta.ino() != path_meta.ino()
     }
 
     fn acquire(&mut self) -> Result<()> {

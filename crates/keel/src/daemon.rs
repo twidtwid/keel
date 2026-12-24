@@ -15,7 +15,7 @@ use crate::media::MediaService;
 use crate::notifications::{NotificationBridge, SignalKind};
 use crate::system::SystemService;
 use crate::timer::FocusTimer;
-use crate::watcher::{AgentWatcher, FileWatcher};
+use crate::watcher::{AgentWatcher, DeviceWatcher, FileWatcher};
 use anyhow::{Context, Result};
 use chrono::{Local, Timelike};
 use keel_core::{
@@ -30,7 +30,7 @@ use keel_streamdeck::HidrawDeckDevice;
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use nix::sys::signal::{SigSet, Signal};
 use nix::sys::signalfd::{SfdFlags, SignalFd};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::{AsFd, BorrowedFd};
@@ -39,6 +39,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const FRAME_INTERVAL: Duration = Duration::from_millis(33); // ~30 fps while animating
+const HOTPLUG_DEBOUNCE: Duration = Duration::from_millis(350);
 const JPEG_QUALITY: u8 = 88;
 const MAX_IPC_LINE_BYTES: u64 = 16 * 1024;
 
@@ -672,10 +673,13 @@ impl ManagedDeck {
 pub struct Daemon {
     config_path: PathBuf,
     theme_path: PathBuf,
+    exclude_decks: Vec<String>,
     config: Config,
     compositor: RgbCompositor,
     rgb_devices: Vec<Box<dyn RgbDevice>>,
     decks: Vec<ManagedDeck>,
+    next_deck_id: u64,
+    pending_hotplug: Option<Instant>,
     fonts: Option<FontSet>,
     keypad: VirtualKeypad,
     volume: (Option<u8>, bool),
@@ -700,87 +704,12 @@ impl Daemon {
         let theme_path = config.theme_file();
         let theme = OmarchyTheme::load(&theme_path).unwrap_or_default();
 
-        // 1. Discover RGB devices (Corsair Bragi keyboards + HID LampArray dial rings).
-        let mut rgb_devices: Vec<Box<dyn RgbDevice>> = Vec::new();
-        for kb in keel_bragi::discover() {
-            eprintln!(
-                "keel: rgb {} ({:04x}:{:04x}, {} LEDs, fw {})",
-                kb.spec().name,
-                kb.spec().vid,
-                kb.spec().pid,
-                kb.spec().led_count,
-                kb.spec().firmware.as_deref().unwrap_or("unknown")
-            );
-            rgb_devices.push(Box::new(kb));
-        }
-        if config.rgb.dial_rings {
-            for rings in keel_lamparray::discover() {
-                eprintln!(
-                    "keel: rgb {} ({:04x}:{:04x}, {} lamps)",
-                    rings.spec().name,
-                    rings.spec().vid,
-                    rings.spec().pid,
-                    rings.spec().led_count
-                );
-                rgb_devices.push(Box::new(rings));
-            }
-        }
+        // Arm the USB/HID hotplug watcher *before* initial discovery so devices finishing
+        // Thunderbolt/USB enumeration or udev `uaccess` ACL assignment mid-startup can
+        // never slip between the initial scan and the event loop.
+        let mut device_watcher = DeviceWatcher::new()?;
 
-        // 2. Discover Stream Deck devices (Galleon 100 SD, Stream Deck+, Stream Deck Mini).
         let startup_now = Instant::now();
-        let mut decks = Vec::new();
-        for (deck_seq, mut dev) in keel_streamdeck::discover(&exclude_decks)
-            .into_iter()
-            .enumerate()
-        {
-            let deck_cfg = config.deck_config_for(dev.spec().slug);
-            if !deck_cfg.enabled {
-                continue;
-            }
-            if let Err(err) = dev.keep_alive() {
-                eprintln!(
-                    "keel: keep-alive init warning for {}: {err}",
-                    dev.spec().name
-                );
-            }
-            if let Err(err) = dev.set_brightness(deck_cfg.brightness) {
-                eprintln!(
-                    "keel: brightness init warning for {}: {err}",
-                    dev.spec().name
-                );
-            }
-            eprintln!(
-                "keel: deck {} ({:04x}:{:04x}, {}x{} keys, {} dials, serial={})",
-                dev.spec().name,
-                dev.spec().vid,
-                dev.spec().pid,
-                dev.spec().key_cols,
-                dev.spec().key_rows,
-                dev.spec().dial_count,
-                dev.serial().unwrap_or("-")
-            );
-            decks.push(ManagedDeck::new(
-                (deck_seq as u64) + 1,
-                dev,
-                deck_cfg,
-                startup_now,
-            ));
-        }
-
-        let fonts = if !decks.is_empty() {
-            match FontSet::load_system() {
-                Ok(f) => Some(f),
-                Err(err) => {
-                    eprintln!(
-                        "keel: warning: could not load system font ({err}); deck rendering disabled"
-                    );
-                    None
-                }
-            }
-        } else {
-            None
-        };
-
         let compositor = RgbCompositor::new(&config.rgb, theme);
         let volume = read_system_volume();
         let agent_paths = config.agent_paths();
@@ -799,11 +728,14 @@ impl Daemon {
         let mut daemon = Self {
             config_path: config_path.clone(),
             theme_path: theme_path.clone(),
+            exclude_decks,
             config,
             compositor,
-            rgb_devices,
-            decks,
-            fonts,
+            rgb_devices: Vec::new(),
+            decks: Vec::new(),
+            next_deck_id: 1,
+            pending_hotplug: None,
+            fonts: None,
             keypad: VirtualKeypad::new(),
             volume,
             agents,
@@ -816,6 +748,7 @@ impl Daemon {
             locale,
             locale_override: None,
         };
+        daemon.rescan_devices(startup_now);
         daemon
             .compositor
             .set_dial_indicators(daemon.volume.1, daemon.timer.is_running());
@@ -849,7 +782,13 @@ impl Daemon {
             daemon.compositor.brightness()
         );
 
-        let res = daemon.event_loop(&sigfd, &listener, &mut watcher, &mut agent_watcher);
+        let res = daemon.event_loop(
+            &sigfd,
+            &listener,
+            &mut watcher,
+            &mut agent_watcher,
+            &mut device_watcher,
+        );
         daemon.shutdown();
         let _ = fs::remove_file(&socket_path);
         res
@@ -861,9 +800,16 @@ impl Daemon {
         listener: &UnixListener,
         watcher: &mut FileWatcher,
         agent_watcher: &mut AgentWatcher,
+        device_watcher: &mut DeviceWatcher,
     ) -> Result<()> {
         loop {
             let now = Instant::now();
+
+            // Run debounced USB/HID hotplug rescan when due.
+            if self.pending_hotplug.is_some_and(|due| now >= due) {
+                self.pending_hotplug = None;
+                self.rescan_devices(now);
+            }
 
             // Check per-deck minute ticks for screens that display a clock (also refreshes
             // reset countdowns on the Agents dashboard).
@@ -1009,18 +955,20 @@ impl Daemon {
                 agent_watch_ready,
                 media_ready,
                 system_ready,
+                device_watch_ready,
                 ready_decks,
                 dead_decks,
                 ready_rgb,
                 dead_rgb,
             ) = {
-                let mut pollfds = Vec::with_capacity(6 + deck_fds.len() + rgb_monitors.len());
+                let mut pollfds = Vec::with_capacity(7 + deck_fds.len() + rgb_monitors.len());
                 pollfds.push(PollFd::new(sigfd.as_fd(), PollFlags::POLLIN));
                 pollfds.push(PollFd::new(listener.as_fd(), PollFlags::POLLIN));
                 pollfds.push(PollFd::new(watcher.as_fd(), PollFlags::POLLIN));
                 pollfds.push(PollFd::new(agent_watcher.as_fd(), PollFlags::POLLIN));
                 pollfds.push(PollFd::new(self.media.wakeup_fd(), PollFlags::POLLIN));
                 pollfds.push(PollFd::new(self.system.wakeup_fd(), PollFlags::POLLIN));
+                pollfds.push(PollFd::new(device_watcher.as_fd(), PollFlags::POLLIN));
 
                 for &(_, fd) in &deck_fds {
                     // SAFETY: owned by `self.decks` which outlives `pollfds`.
@@ -1045,8 +993,9 @@ impl Daemon {
                 let agent_watch_ready = is_readable(&pollfds[3]);
                 let media_ready = is_readable(&pollfds[4]);
                 let system_ready = is_readable(&pollfds[5]);
+                let device_watch_ready = is_readable(&pollfds[6]);
 
-                let deck_base = 6;
+                let deck_base = 7;
                 let mut ready_decks = Vec::new();
                 let mut dead_decks = Vec::new();
                 for (i, &(idx, _)) in deck_fds.iter().enumerate() {
@@ -1077,6 +1026,7 @@ impl Daemon {
                     agent_watch_ready,
                     media_ready,
                     system_ready,
+                    device_watch_ready,
                     ready_decks,
                     dead_decks,
                     ready_rgb,
@@ -1179,6 +1129,11 @@ impl Daemon {
                 }
             }
 
+            // 3e. USB/HID device hotplug (debounced inotify on /dev/hidraw* and /dev/bus/usb)
+            if device_watch_ready && device_watcher.drain_events() {
+                self.pending_hotplug = Some(Instant::now() + HOTPLUG_DEBOUNCE);
+            }
+
             // 4. Stream Deck inputs (keys, dials, touchstrip) & clean disconnect detachment
             let mut decks_to_remove = dead_decks;
             for deck_idx in ready_decks {
@@ -1245,6 +1200,110 @@ impl Daemon {
         for idx in indices.into_iter().rev() {
             let removed = self.rgb_devices.remove(idx);
             eprintln!("keel: detached rgb {}", removed.spec().name);
+        }
+    }
+
+    /// Prune unplugged/stale device nodes and attach any newly enumerated RGB devices
+    /// and Stream Decks without disturbing already-open hardware.
+    fn rescan_devices(&mut self, now: Instant) {
+        let stale_rgb: Vec<usize> = self
+            .rgb_devices
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, d)| (d.is_disconnected() || d.is_node_stale()).then_some(idx))
+            .collect();
+        self.detach_rgb_devices(stale_rgb);
+
+        let stale_decks: Vec<usize> = self
+            .decks
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, d)| d.device.is_node_stale().then_some(idx))
+            .collect();
+        self.detach_decks(stale_decks);
+
+        let open_rgb_paths: HashSet<PathBuf> = self
+            .rgb_devices
+            .iter()
+            .filter_map(|d| d.device_path().map(Path::to_path_buf))
+            .collect();
+        let open_deck_paths: HashSet<PathBuf> = self
+            .decks
+            .iter()
+            .map(|d| d.device.path().to_path_buf())
+            .collect();
+
+        let mut rgb_added = false;
+        for kb in keel_bragi::discover_excluding(&open_rgb_paths) {
+            eprintln!(
+                "keel: rgb {} ({:04x}:{:04x}, {} LEDs, fw {})",
+                kb.spec().name,
+                kb.spec().vid,
+                kb.spec().pid,
+                kb.spec().led_count,
+                kb.spec().firmware.as_deref().unwrap_or("unknown")
+            );
+            self.rgb_devices.push(Box::new(kb));
+            rgb_added = true;
+        }
+        if self.config.rgb.dial_rings {
+            for rings in keel_lamparray::discover_excluding(&open_rgb_paths) {
+                eprintln!(
+                    "keel: rgb {} ({:04x}:{:04x}, {} lamps)",
+                    rings.spec().name,
+                    rings.spec().vid,
+                    rings.spec().pid,
+                    rings.spec().led_count
+                );
+                self.rgb_devices.push(Box::new(rings));
+                rgb_added = true;
+            }
+        }
+        if rgb_added {
+            self.compositor.mark_dirty();
+        }
+
+        for mut dev in keel_streamdeck::discover_excluding(&self.exclude_decks, &open_deck_paths) {
+            let deck_cfg = self.config.deck_config_for(dev.spec().slug);
+            if !deck_cfg.enabled {
+                continue;
+            }
+            if let Err(err) = dev.keep_alive() {
+                eprintln!(
+                    "keel: keep-alive init warning for {}: {err}",
+                    dev.spec().name
+                );
+            }
+            if let Err(err) = dev.set_brightness(deck_cfg.brightness) {
+                eprintln!(
+                    "keel: brightness init warning for {}: {err}",
+                    dev.spec().name
+                );
+            }
+            eprintln!(
+                "keel: deck {} ({:04x}:{:04x}, {}x{} keys, {} dials, serial={})",
+                dev.spec().name,
+                dev.spec().vid,
+                dev.spec().pid,
+                dev.spec().key_cols,
+                dev.spec().key_rows,
+                dev.spec().dial_count,
+                dev.serial().unwrap_or("-")
+            );
+            let id = self.next_deck_id;
+            self.next_deck_id = self.next_deck_id.saturating_add(1);
+            self.decks.push(ManagedDeck::new(id, dev, deck_cfg, now));
+        }
+
+        if !self.decks.is_empty() && self.fonts.is_none() {
+            match FontSet::load_system() {
+                Ok(f) => self.fonts = Some(f),
+                Err(err) => {
+                    eprintln!(
+                        "keel: warning: could not load system font ({err}); deck rendering disabled"
+                    );
+                }
+            }
         }
     }
 
@@ -1692,6 +1751,9 @@ impl Daemon {
             });
         };
 
+        if let Some(due) = self.pending_hotplug {
+            consider(due.saturating_duration_since(now));
+        }
         if let Some(t) = self.compositor.next_frame_at() {
             consider(t.saturating_duration_since(now));
         }
@@ -1786,6 +1848,7 @@ impl Daemon {
                 deck.dirty.mark_all();
             }
         }
+        self.rescan_devices(now);
         Ok(())
     }
 
